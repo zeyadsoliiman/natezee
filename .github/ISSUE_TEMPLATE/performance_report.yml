@@ -1,0 +1,38 @@
+name: Performance report
+description: Share how Nate Zee runs on your hardware.
+title: "[Performance]: "
+labels: ["performance"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Nate Zee version
+      placeholder: v0.1
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: GPU and video memory, driver version, CPU and RAM.
+    validations:
+      required: true
+  - type: input
+    id: fps
+    attributes:
+      label: Average rendered fps
+      description: Do not count generated frames.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: Resolution, upscaler and scale, frame generation, ray tracing, texture detail and density.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Scene, session length, stutter, visual problems. Attach logs\play.log if you can.

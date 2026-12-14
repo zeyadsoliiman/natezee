@@ -1,6 +1,8 @@
 # Credits
 
-Nate Zee is a modified version of the projects below, all GNU GPL v3.0. The GPL asks that their authors stay named. Nate Zee's own changes were made in December 2026: even frame pacing, the 1080p monitor mode, the frame generation boost switch, the crash recorder switch, density and screen effect options, a faster unpacker, the new launcher look, and the rename.
+Nate Zee is a modified version of the projects below, all released under the GNU GPL v3.0. It exists because of their work.
+
+Nate Zee's own changes were made in December 2026: Even Frame Pacing, 1080p Monitor Mode, the Frame Gen Boost and recorder switches, the 40 FPS Preset, the pre-launch checks, the launcher theme, the integration of the features credited below, and the rename.
 
 ## Based on
 
@@ -23,8 +25,15 @@ Ported or adapted from `larpcity/larp`:
 
 ## Community Forks
 
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GNU GPL v3.0): Zero-GS `TOPO(19)` host expansion and vertex shaders, deferred thin command-list recording & COM pinning, waterfall eliminator ideas, DLSS-G `eWarnOutOfVRAM` handling, shader replacements, and launcher UX inspiration. Nate Zee also takes from it the crowd and traffic density options, depth of field and heat haze switches, the ray tracing switch, and audio fixes.
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GNU GPL v3.0): Zero-GS `TOPO(19)` host expansion and vertex shaders, deferred thin command-list recording & COM pinning, waterfall eliminator ideas, DLSS-G `eWarnOutOfVRAM` handling, shader replacements, and launcher UX inspiration. Nate Zee also integrates its crowd and traffic density options, depth of field and heat haze switches, ray tracing switch, libdeflate decompression, streaming memory reuse and console floating-point mode.
 - **[flirsys/larp-fox](https://github.com/flirsys/larp-fox)** (GNU GPL v3.0): Hand-written shader replacements (`0184869d`, `3084ebdc`, `41a3abc0`).
+
+- **Darner** by TrustNo1 (`git.gtahub.st/trustno1/Darner`) and tyr0nsur (GNU GPL v3.0): screen effect switches (depth of field, heat haze, vignette and dark edges), native mouse camera, HDR10 presentation, NVIDIA driver profile, key-cap prompts, Streamline frame generation and descriptor lock striping.
+- **VIctory** and its forks (GNU GPL v3.0): **VIctory-xmem** by lobomfz (DualSense triggers and haptics, range allocator), **ReVIctory** by staticman256 (descriptor handling), **VIctory-RTX** and **longroad** (native float operations), and shader translator fixes by cool_fox and Bruno Magalhães.
+- **VIda** and **VI-Patch** by ZiZc3: earlier versions of the screen effect changes ported through Darner.
+- **Zettrox** (Z-ROX): controller hold for the trainer menu.
+
+The exact project, file or commit is named in the source file that uses it.
 
 ## Third-Party Libraries
 
@@ -33,4 +42,4 @@ Ported or adapted from `larpcity/larp`:
 - **DirectX 12 Agility SDK** (`D3D12Core.dll`) - Microsoft Corporation
 - **NVIDIA DLSS / AMD FSR** - Proprietary libraries owned by NVIDIA / AMD; not included in Nate Zee releases.
 
-If any attribution was missed, please open an issue and it will be added.
+If an attribution is missing or wrong, please open an issue and it will be corrected.

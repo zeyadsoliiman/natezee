@@ -1,27 +1,39 @@
-# CLI Commands & Environment Variables Reference
+# Command line and environment variables
 
 ---
 
-## 1. CLI Subcommands (`natezee.exe`)
+For normal play, use the launcher: it sets everything described here. This page is for running the engine (`bin\natezee.exe`) directly, for testing and troubleshooting.
+
+## 1. Commands
 
 Use the global `--lang <TAG>` option to choose the display language for a command, for example `natezee.exe --lang fr config`. An explicit tag takes precedence over `NATEZEE_LANGUAGE`. Use `auto` for the system language.
 
 | Command | Description |
 |---|---|
-| `natezee.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
+| `natezee.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (the launcher runs this command for you). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
 | `natezee.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `natezee.exe` (no Admin needed). |
 | `natezee.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Natezee (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `natezee.exe nv-profile --remove` | Removes the `"Natezee (shader heap)"` NVIDIA profile (requires Administrator). |
-| `natezee.exe zip-logs` | Bundles the `*.log` and `*.txt` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `BUILD.txt`, `controls.ini`, `crashes.log`, `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, from `NATEZEE_PIPELINE_CACHE_DIR` or `pipelines\` under the cache) into `natezee-logs-<timestamp>.zip`. The zip goes to `Natezee\logs\` when that folder exists, otherwise to the package root (`Natezee\`). Common profile paths in text are masked. Review the archive before sharing. |
+| `natezee.exe zip-logs` | Bundles the `*.log` and `*.txt` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `BUILD.txt`, `controls.ini`, `crashes.log`, `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, from `NATEZEE_PIPELINE_CACHE_DIR` or `pipelines\` under the cache) into `natezee-logs-<timestamp>.zip`. The zip goes to `logs\` when that folder exists, otherwise to the Nate Zee folder. Common profile paths in text are masked. Review the archive before sharing. |
 | `natezee.exe config` | Displays active `NATEZEE_GAME_DIR`, `NATEZEE_CACHE_DIR`, and `NATEZEE_DATA_DIR` paths. |
 
-`natezee.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
+`natezee.exe config` also checks that the cache and data folders are outside the source tree. To move them, set `NATEZEE_CACHE_DIR` and `NATEZEE_DATA_DIR`.
 
 ---
 
 ## 2. Environment Variables (`NATEZEE_*`)
 
-The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `NATEZEE_*` variables in `Natezee\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `natezee.exe run` directly, shell variables are inherited.
+The launcher clears inherited `NATEZEE_*` variables and sets its own from your settings, so variables set in Windows have no effect when you start the game from it. To use a variable from this page, run the engine from PowerShell:
+
+```powershell
+cd D:\NateZee
+$env:NATEZEE_CACHE_DIR = "$PWD\cache"   # the same cache and saves as the launcher
+$env:NATEZEE_DATA_DIR = "$PWD\data"
+$env:NATEZEE_SKIP_INTRO = '1'
+.\bin\natezee.exe run "D:\Game\game_scarlett_master.exe" --execute --console series-s
+```
+
+Issue numbers such as `#590` refer to the [larp](https://github.com/larpcity/larp) project.
 
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
@@ -60,7 +72,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `NATEZEE_*
 | `NATEZEE_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `NATEZEE_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `NATEZEE_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `NATEZEE_HDR=1`. |
-| `NATEZEE_MFG_UNLOCKER` | `0`, `1` *(or `true`, `on`)* | `0` | Enables the built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada with DLSS-G 310.1+/310.7+ / OTA `.bin` and RTX 50 Blackwell) and loads an external `winmm.dll` / `MFGUnlocker.dll` from `<exe>\mfg\`, `<exe>\..\mfg\`, `%LOCALAPPDATA%\natezee\{mfg,mfg-unlocker}\`, `%LOCALAPPDATA%\darner\{mfg,mfg-unlocker}\`, or `<exe>\winmm.dll` before D3D12/Streamline init if present (also the `F10` **MFG Unlocker** toggle). With `NATEZEE_FG_BACKEND` unset, picks `streamline` automatically when both an external unlocker DLL and Streamline files are found; skips loading the external DLL if Streamline files are missing to avoid NGX `0xBAD00001`. On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline FG still works; a one-shot warning is logged. Setup: [setup-and-quickstart.md](setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation). |
+| `NATEZEE_MFG_UNLOCKER` | `0`, `1` *(or `true`, `on`)* | `0` | Enables the built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada with DLSS-G 310.1+/310.7+ / OTA `.bin` and RTX 50 Blackwell) and loads an external `winmm.dll` / `MFGUnlocker.dll` from `<exe>\mfg\`, `<exe>\..\mfg\`, `%LOCALAPPDATA%\natezee\{mfg,mfg-unlocker}\`, `%LOCALAPPDATA%\darner\{mfg,mfg-unlocker}\`, or `<exe>\winmm.dll` before D3D12/Streamline init if present (also the `F10` **MFG Unlocker** toggle). With `NATEZEE_FG_BACKEND` unset, picks `streamline` automatically when both an external unlocker DLL and Streamline files are found; skips loading the external DLL if Streamline files are missing to avoid NGX `0xBAD00001`. On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline FG still works; a one-shot warning is logged. |
 | `NATEZEE_DLSS_LOG` | `0`, `1` | `0` | For `1`, include NVIDIA NGX library log messages in `play.log` at info level (also works in ordinary release builds). |
 | `NATEZEE_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). Setting this alone enables loading even without `NATEZEE_MFG_UNLOCKER=1` and warns if the path is missing. |
 | `NATEZEE_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F10` -> `nvapi_cvv`, applies on next start). |
@@ -179,5 +191,5 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `NATEZEE_*
 | `NATEZEE_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/natezee/build.rs`. Every source goes through the pool, largest first; each `dxc` peaks near 260 MB, so the default stays near 1 GB. |
 | `NATEZEE_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
 | `NATEZEE_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
-| `NATEZEE_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/natezee/pull/1279#issuecomment-7464163000) |
+| `NATEZEE_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `NATEZEE_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |

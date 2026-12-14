@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup guide and troubleshooting
+    url: https://github.com/zeyadsoliiman/natezee#troubleshooting
+    about: Solutions for common problems.
