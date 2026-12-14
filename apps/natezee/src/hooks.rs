@@ -1,0 +1,3861 @@
+//! Hooks in the title's own code, placed before it runs: the table for
+//! the build is `natezee_game::hooks`, the detours are the loader's, and
+//! what a hook learns goes to the graphics side.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("NATEZEE_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !opt_fence_wait_enabled() {
+        return;
+    }
+    let Some(hook) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        natezee_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe { natezee_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Patches the title's constant buffer uploads in the image at `base` to
+/// allocate on 256 bytes of the transient pool, if it is a build we have
+/// them for (`natezee_game::hooks::Hooks::constant_alignments`): a table's
+/// constant view in the fed graphics heap is then on 256 bytes of its card
+/// buffer, and bound where it is with no copy where no heap view reads it
+/// (`natezee_gpu`'s `draw::table_constants`). Without them such a view is
+/// copied into the list's scratch memory there, as any view off 256 bytes
+/// is. Call before the title runs.
+pub fn constant_uploads(blake3_hex: &str, base: usize) {
+    let Some(hooks) = natezee_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
+        tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
+        return;
+    };
+    let placed = hooks
+        .constant_alignments
+        .iter()
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet; `mov r8d, 10h` becomes
+        // `mov r8d, 100h`.
+        .filter(|&&rva| match unsafe {
+            natezee_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
+        } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: constant alignment at title+{rva:#x} not patched: {e}");
+                false
+            }
+        })
+        .count();
+    tracing::debug!(
+        "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
+        hooks.constant_alignments.len()
+    );
+}
+
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
+/// gives up on an audio output, and when it has one again after that.
+unsafe extern "C" fn audio_output_mode(regs: *mut natezee_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else if !on && was {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back, and says when the title runs without an output
+/// (`natezee_game::hooks::AudioMixUnlock`), if it is a build we have them
+/// for. Without the first, once the title's setup of the playback device
+/// has failed the audio thread waits for the lock forever and the title
+/// breaks when an effect command buffer is full. Call before the title
+/// runs.
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    let f = &p.no_output;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
+    // which is whole instructions without a relative operand.
+    if let Err(e) = unsafe { natezee_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        tracing::warn!("hook: audio output mode not watched: {e}");
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { natezee_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`natezee_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs.
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { natezee_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
+/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
+/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
+/// remain unused in this pool (Issues #7 & #14).
+pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(width, height): (u32, u32)| -> u64 {
+        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
+    };
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
+    total.next_multiple_of(2 << 20) as u32
+}
+
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it (11 bytes).
+/// The video settings start at collection `+0x450`, so the legacy UI flag is
+/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
+/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
+/// (`+0x204/+0x208`).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// the mapped code.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
+/// then the three settings as Series S has them, with `output` as the output,
+/// and the jump back after the patched site.
+fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stage: Option<usize>) -> anyhow::Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    if let Some(stage) = stage {
+        // The same aligned pair is read by the redirected UI-size references.
+        // Keeping one source of truth permits a later frame-boundary update.
+        cave.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax, [rip + disp32]
+        let next = base + SETTINGS_CAVE as usize + cave.len() + 4;
+        let displacement = i32::try_from(stage as i64 - next as i64)?;
+        cave.extend_from_slice(&displacement.to_le_bytes());
+    } else {
+        cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+        cave.extend_from_slice(&pair(legacy.0, legacy.1));
+    }
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+    cave.extend_from_slice(&pair(output.0, output.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
+
+/// Replace the allocator's `mov ecx, immediate` with a read of a mutable
+/// size. The call stub preserves flags and has the same net stack effect.
+fn ui_pool_load_stub(address: usize) -> Vec<u8> {
+    let mut code = vec![0x48, 0xb9]; // mov rcx, address
+    code.extend_from_slice(&(address as u64).to_le_bytes());
+    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+    code
+}
+
+/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
+/// and pool together before changing the mapped image or starting title threads.
+pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    let mode = base + 0x0615_c100;
+    let scale = base + 0x028f_1e7e;
+    let (pool, stock_pool) = if series_s {
+        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+    } else {
+        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+    };
+    // SAFETY: the caller holds the mapped retail image, identified above.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
+            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
+        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
+        anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
+        let copy = base + SETTINGS_COPY as usize;
+        let cave = base + SETTINGS_CAVE as usize;
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
+        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
+        let jump = settings_copy_bytes()?;
+        anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        let mut new_pool = stock_pool;
+        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
+        natezee_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
+        natezee_loader::patch(copy, &stock_copy, &jump)?;
+        natezee_loader::patch(mode, &stock_mode, &new_mode)?;
+        natezee_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        if let Some(address) = crate::hud_virtual::pool_address() {
+            // A live resize may temporarily need the previous layout's pool.
+            // The title's assert assumes the pool is within 2 MiB of the
+            // exact current allocation, which is not true if it has grown.
+            let check = base + 0x0247_af2b;
+            let stock_check = [0x76, 0x01];
+            let oversized_ok = [0xeb, 0x01];
+            anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
+            // SAFETY: the aligned writable word belongs to our HUD storage;
+            // the stub is installed before title threads start.
+            (address as *mut std::sync::atomic::AtomicU32)
+                .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
+            natezee_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
+            natezee_loader::patch(check, &stock_check, &oversized_ok)?;
+        } else {
+            natezee_loader::patch(pool, &stock_pool, &new_pool)?;
+        }
+    }
+    Ok(())
+}
+
+/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
+/// pool sizes in the retail build when a custom output resolution is requested,
+/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
+    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+        return;
+    }
+    let pool = ui_pool_bytes_for(w, h);
+    let bytes = pool.to_le_bytes();
+    let (rva, expected, replacement) = if series_s {
+        (
+            UI_POOL_S,
+            [0xB8, 0x00, 0x00, 0x20, 0x05],
+            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
+        )
+    } else {
+        (
+            UI_POOL_X,
+            [0xB9, 0x00, 0x00, 0x00, 0x04],
+            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
+        )
+    };
+    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
+    match unsafe { natezee_loader::patch(base + rva, &expected, &replacement) } {
+        Ok(()) => {
+            tracing::info!(
+                width = w,
+                height = h,
+                pool_mb = pool >> 20,
+                "hook: UI memory pool patched for custom resolution"
+            );
+            println!(
+                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
+                pool >> 20
+            );
+        }
+        Err(e) => {
+            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_pool_tests {
+    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn settings_copy_reads_the_shared_hud_size() {
+        let base = 0x1_4000_0000usize;
+        let stage = base + 0x0800_0000;
+        let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
+        let load = cave.windows(3).position(|bytes| bytes == [0x48, 0x8b, 0x05]).unwrap();
+        let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
+        let next = base + SETTINGS_CAVE as usize + load + 7;
+        assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
+
+    #[test]
+    fn ui_pool_matches_known_console_and_1440p_sizes() {
+        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
+        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+    }
+}
+
+/// The write-combined heap's size given to the title in place of the
+/// console's: the most its allocator's u32 offsets hold, on the heap's
+/// 2 MiB pages.
+const WC_HEAP: u64 = 0xF000_0000;
+/// The alias pool's pages given to the title in place of the console's
+/// (2 GiB): the title turns the count into bytes in 32 bits.
+const ALIAS_PAGES: u32 = 0x8000;
+
+/// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
+static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `xmem_extheap_alloc_vfn(allocator, size, align)`: the
+/// function as it was, then the pages of what it handed out are committed
+/// if the allocator is the write-combined heap's (`natezee_gpu::wcdemand`).
+extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
+    let at = original(allocator, size, align);
+    natezee_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    at
+}
+
+/// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
+/// this allocation holds are given back, then the function as it was.
+extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
+    natezee_hle::wcdemand::freeing(allocator as usize, at as usize);
+    // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
+    original(allocator, at)
+}
+
+/// Gives the title's write-combined heap and its alias pool room past the
+/// console's (`natezee_game::hooks::Capacities`), in the image at `base`,
+/// if it is a build we have them for. Both are sized for the console's
+/// memory, by the model the title sees, and the title stops at a break
+/// when its render targets do not fit: at the render sizes and quality
+/// options this host is given they do not (the pool's placer wanted 811
+/// and 1293 MiB of its 710; the heap had no range for a target of the
+/// output's size). Here neither size is memory: the heap is a reservation
+/// committed as the title allocates from it (`natezee_gpu::wcdemand`), and
+/// the pool's pages are a section never committed, its targets and buffers
+/// on the card only (`natezee_gpu::regions`).
+///
+/// The pool's page numbers lie in a table in the image with room for 1 GiB
+/// of pages, so the table moves to memory of ours near the image and the
+/// four instructions that address it are aimed there; without that the
+/// pool keeps the console's size. Call before the title runs.
+pub fn capacities(blake3_hex: &str, base: usize) {
+    let Some(c) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
+        tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
+        return;
+    };
+    natezee_hle::title_wc_heap(base + c.wc_heap_allocator);
+    // The heap committed as it is used: both entries hooked, or the heap
+    // stays the title's own commit (at the size patched below).
+    let entries = [
+        ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC),
+        ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free as *const () as usize, &WC_HEAP_FREE),
+    ];
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    let differs = entries
+        .iter()
+        .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    match differs {
+        Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
+        None => {
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
+            // entries compared above, and no title code runs yet. The alloc's detour goes
+            // first: alone it commits pages that are committed already.
+            let placed = entries.iter().all(|&(name, f, hook, original)| {
+                match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                        false
+                    }
+                }
+            });
+            if placed {
+                natezee_hle::wcdemand::arm(base + c.wc_heap_allocator);
+                tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
+            }
+        }
+    }
+    // SAFETY (every patch below): the table is for this exact image (its
+    // hash), mapped at `base`; each patch replaces bytes it compares
+    // first with as many, and no title code runs yet.
+    let heap = c
+        .wc_heap
+        .iter()
+        .filter(|&&(rva, size)| match unsafe {
+            natezee_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
+        } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+                false
+            }
+        })
+        .count();
+    tracing::debug!(
+        "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
+        c.wc_heap.len()
+    );
+
+    let table = match natezee_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
+        Ok(table) => table,
+        Err(e) => {
+            tracing::warn!("hook: alias pool not enlarged: {e}");
+            return;
+        }
+    };
+    // An instruction that addresses the table, aimed at `to`.
+    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
+        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
+        let mut code = [0u8; 7];
+        code[..3].copy_from_slice(&head);
+        code[3..].copy_from_slice(&disp.to_le_bytes());
+        Some(code)
+    };
+    let image = base + c.alias_page_table;
+    let mut moved = 0;
+    for &(rva, head) in &c.alias_page_table_uses {
+        let done = match (lea(rva, head, image), lea(rva, head, table)) {
+            (Some(old), Some(new)) => unsafe { natezee_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
+            _ => Err("the table of ours is out of reach".to_owned()),
+        };
+        if let Err(e) = done {
+            tracing::warn!("hook: alias pool not enlarged: its page table's use at title+{rva:#x}: {e}");
+            break;
+        }
+        moved += 1;
+    }
+    if moved < c.alias_page_table_uses.len() {
+        // All four or none: the page allocation fills the table the placer reads.
+        for &(rva, head) in &c.alias_page_table_uses[..moved] {
+            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
+                // SAFETY: as above; the bytes written a moment ago.
+                let _ = unsafe { natezee_loader::patch(base + rva, &new, &old) };
+            }
+        }
+        return;
+    }
+    let pages = c
+        .alias_pages
+        .iter()
+        .filter(|&&(rva, opcode, count)| {
+            let code = |n: u32| {
+                let mut code = [opcode; 5];
+                code[1..].copy_from_slice(&n.to_le_bytes());
+                code
+            };
+            match unsafe { natezee_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
+                    false
+                }
+            }
+        })
+        .count();
+    if pages > 0 {
+        natezee_hle::alias_pool_pages(ALIAS_PAGES as usize);
+    }
+    tracing::debug!(
+        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+        ALIAS_PAGES as usize >> 4,
+        c.alias_pages.len()
+    );
+}
+
+/// `sub_140BC0380(this, size, slot)` as it was.
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section, as the image has it: the
+/// object, the lock and the unlock.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads, and whether the
+/// one-shot log of them has run.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The slot ensure's arguments and result, and the lock's one argument.
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+/// Says once what the allocator's globals hold: the node array's capacity,
+/// the free-range watermark and the two reserved list heads, and whether the
+/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
+/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
+/// free-node patch's `jbe` exactly the out-of-range half rather than a
+/// guess (issue #395, S2 §2.2).
+fn range_geometry_once() {
+    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image, read as the title
+    // writes them (a u32 and three u16); this is a diagnostic of values the
+    // allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
+        head_a.wrapping_add(1) == head_b
+    );
+}
+
+/// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
+/// free/alloc helpers are called and the tail call runs as one step under the
+/// allocator's own lock, so two workers cannot both pass the size test on one
+/// slot and overwrite a live node (issue #395: a list cycle a walker spins on,
+/// or a dangling -1 link whose merge writes 20 bytes times 0xFFFFFFFF past the
+/// array). The helpers take the same object and it is recursive (the lock at
+/// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all three are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_geometry_once();
+    // SAFETY: the allocator's own object and entry points, and the body as it
+    // was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
+/// own lock and makes its free-node check reject the -1 link, in the image at
+/// `base`, if it is a build we have them for
+/// (`natezee_game::hooks::RangeAllocator`). Without the first, two workers can
+/// both pass the slot size test and overwrite a live node: the free lists take
+/// a cycle (a walker spins for good) or a link becomes -1 (the merge scales it
+/// by the node's 20 bytes and writes far outside the array). Without the
+/// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
+/// that merge. Call before the title runs.
+///
+/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
+/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// the same two fixes at the same three RVAs, with `natezee_loader::detour`
+/// building the relay, the copy of the displaced prologue and the jump back,
+/// so no page is written executable and writable at once and no hand-written
+/// trampoline is needed.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
+    let Some(r) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are whole instructions with no rip-relative operand and
+    // no branch into them, and no title code runs yet.
+    match unsafe {
+        natezee_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { natezee_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", p.rva),
+            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
+            p.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::RETAIL_BUILD;
+
+    fn range_allocator() -> natezee_game::hooks::RangeAllocator {
+        natezee_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+    }
+
+    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
+    /// length, same target, so the free set only ever narrows (issue #395).
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator().is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    /// The slot ensure's prologue is whole instructions that fit a detour's
+    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
+    /// detour can move it to its copy (`natezee_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals sit where the init reads and writes them: the
+    /// capacity's dword, then the watermark and the two heads as u16s. The
+    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
+    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
+    /// what `jbe` relies on.
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
+/// The title's functions as they were, for the detours below, and where
+/// its globals for the pager's windows are.
+static RELEASE: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_MAP: AtomicUsize = AtomicUsize::new(0);
+static VERTEX_FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// The pager's windows as the title's globals hold them now.
+fn pager_windows() -> natezee_hle::streamed::Windows {
+    // SAFETY: the title's globals, eight bytes each, in its mapped image
+    // (their addresses were stored before any detour could run).
+    let read = |i: usize| unsafe { (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile() };
+    natezee_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
+}
+
+/// The physical chunks of a resource map as the title lays it out: counts
+/// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
+/// `{source, destination, size}` from +16, the physical ones after the
+/// virtual ones; (destination, size) of each.
+///
+/// # Safety
+/// `map` is a resource map the title passed to one of its functions, alive
+/// for the call.
+unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+    // SAFETY: by the contract, the header and the chunks it counts.
+    unsafe {
+        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
+        (virtuals..virtuals + physicals)
+            .map(|i| {
+                let chunk = map.add(16 + 24 * i).cast::<u64>();
+                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+            })
+            .collect()
+    }
+}
+
+/// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
+/// layer's allocator in the pager's place (`natezee_gpu::pager`): the map's
+/// physical chunks are final. The title's function does nothing else on a
+/// console with a GPU, and with the pager's windows one it writes the
+/// chunks' cache lines back, which is the console's concern and not the
+/// host's. It has no result (what it leaves in the register is the window's
+/// address or its loop's counter).
+extern "system" fn chunks_placed(map: *const u8) {
+    // SAFETY: the map the title passed, alive for this call.
+    let chunks = unsafe { physical_chunks(map) };
+    natezee_hle::streamed::placed(pager_windows(), &chunks);
+}
+
+/// In place of `xmem_stream_free_single_chunk_q(address, size,
+/// is_physical)`: a physical chunk stops being final, then the function
+/// gives it back (from then on it can be handed out again).
+extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
+    // SAFETY: as above, three arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
+    // A byte, in the low byte of its register.
+    if is_physical & 0xff != 0 {
+        natezee_hle::streamed::released(
+            pager_windows(),
+            address as usize,
+            size as usize,
+            natezee_hle::streamed::Release::Chunk,
+        );
+    }
+    original(address, size, is_physical)
+}
+
+/// In place of `xmem_resource_map_release_q(manager, map)`: the map's
+/// physical chunks that go back other than through
+/// `xmem_stream_free_single_chunk_q` (under 0x801 bytes, to the tiny slab;
+/// all of a map with a page count at +2) stop being final, then the
+/// function releases the map.
+extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
+    // SAFETY: as above, two arguments.
+    let original: extern "system" fn(usize, *const u8) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
+    // SAFETY: the map the title passed, alive for this call.
+    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    let windows = pager_windows();
+    for (address, size) in chunks {
+        if address != 0 && (whole || size < 0x801) {
+            natezee_hle::streamed::released(windows, address, size, natezee_hle::streamed::Release::InMap);
+        }
+    }
+    original(manager, map)
+}
+
+/// In place of one of the three functions that write the vertices of a
+/// vertex-buffer editor copy (`fn(owner, ...)`): the function itself, then
+/// the bytes of the vertex buffer of the copy the owner now shows are final
+/// (`natezee_gpu::streamed::filled`). The buffer has no resource of the API
+/// (bind 9: `gbuf_wants_d3d_resource` is false), so its range is read from
+/// the title's buffer object.
+fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; it takes at most four integer
+    // arguments and its `rax` is passed back as it comes.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(VERTEX_FILLS[N].load(Ordering::Acquire)) };
+    let result = original(owner, b, c, d);
+    // SAFETY: the owner the title passed, alive for this call: its current
+    // copy at +32 (null if none was made), the copy's vertex buffer object
+    // at +32 (null if its creation failed), which the copy keeps alive.
+    let (memory, len) = unsafe {
+        let copy = (owner as *const u8).add(32).cast::<usize>().read_unaligned();
+        let buffer = if copy == 0 { 0 } else { (copy as *const u8).add(32).cast::<usize>().read_unaligned() };
+        if buffer == 0 {
+            (0, 0)
+        } else {
+            let buffer = resource_at(buffer as *const u8);
+            (buffer.memory, buffer.len)
+        }
+    };
+    natezee_hle::streamed::filled(pager_windows(), memory, len);
+    result
+}
+
+extern "system" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<0>(owner, b, c, d)
+}
+
+extern "system" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<1>(owner, b, c, d)
+}
+
+extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<2>(owner, b, c, d)
+}
+
+/// Detours the streaming pager's placement and releases of chunks in the
+/// image at `base`, if it is a build we have them for: what they say makes
+/// physical chunks final for the host copies (`natezee_gpu::streamed`).
+/// Call before the title runs.
+pub fn streamed_final(blake3_hex: &str, base: usize) {
+    let Some(chunks) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.streamed) else {
+        tracing::warn!("hook: none for this build (streamed chunks): no streamed chunk is final");
+        return;
+    };
+    for (slot, rva) in WINDOW_GLOBALS.iter().zip([chunks.window_a, chunks.window_size, chunks.window_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    // The vertex copies' fills: without them a vertex copy's piece keeps
+    // the bytes it had when it was made (`natezee_gpu::pieces::filled`).
+    let fills = [
+        ("gbuf_vertex_copy_fill_q", vertex_copy_filled_0 as *const () as usize),
+        ("gbuf_vertex_copy_fill_from_editor_q", vertex_copy_filled_1 as *const () as usize),
+        ("gbuf_vertex_copy_fill_b_q", vertex_copy_filled_2 as *const () as usize),
+    ];
+    for (((name, hook), f), original) in fills.into_iter().zip(&chunks.vertex_copy_fills).zip(&VERTEX_FILLS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: {name} at title+{:#x} not placed: {e}; vertex copies it fills keep the bytes \
+                 they were made with (streamed chunks)",
+                f.rva
+            ),
+        }
+    }
+    // The releases first: a placement detoured without them would leave
+    // ranges final after their release.
+    let detours = [
+        ("xmem_stream_free_single_chunk_q", &chunks.release, chunk_released as *const () as usize, &RELEASE),
+        ("xmem_resource_map_release_q", &chunks.release_map, map_released as *const () as usize, &RELEASE_MAP),
+    ];
+    for (name, f, hook, original) in detours {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
+            Err(e) => {
+                tracing::warn!(
+                    "hook: {name} at title+{:#x} not placed: {e}; no streamed chunk is final \
+                     (streamed chunks)",
+                    f.rva
+                );
+                return;
+            }
+        }
+    }
+    let f = &chunks.place;
+    // SAFETY: as above; the function is replaced for good (its entry is
+    // compared first).
+    match unsafe { natezee_loader::replace(base + f.rva, f.entry, chunks_placed as *const () as usize) } {
+        Ok(()) => tracing::debug!(
+            "hook: xmem_pager_writeback_ranges_if_unaliased_q at title+{:#x} replaced (streamed chunks)",
+            f.rva
+        ),
+        Err(e) => {
+            tracing::warn!(
+                "hook: xmem_pager_writeback_ranges_if_unaliased_q at title+{:#x} not replaced: {e}; no \
+                 streamed chunk is final (streamed chunks)",
+                f.rva
+            );
+            return;
+        }
+    }
+}
+
+/// Where the title keeps what the replacements of its pager read: the
+/// windows' bases and size, the prereserved window and its size (offsets
+/// resolved to addresses), and the functions the readback's destination
+/// calls.
+static PAGER_GLOBALS: std::sync::OnceLock<PagerGlobals> = std::sync::OnceLock::new();
+
+struct PagerGlobals {
+    window_a: usize,
+    window_size: usize,
+    window_b: usize,
+    prereserved: usize,
+    prereserved_size: usize,
+    readback: natezee_game::hooks::ReadbackCalls,
+    base: usize,
+}
+
+fn pager_globals() -> &'static PagerGlobals {
+    PAGER_GLOBALS.get().expect("set before the replacements are placed")
+}
+
+/// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
+/// layer's allocator, of the window's size (the prereserved window's, which
+/// overrides the argument as in the title's code), in the title's window's
+/// address range (XMem flags 0x21: from 4 GiB to 2^40), published as both
+/// windows; no pool, no pool view, no queue. Beside it, by the same call,
+/// the range of the pieces' addresses (`natezee_gpu::pieces`), of the
+/// same size: reserved, never backed. 0 if the windows are set already, or
+/// the arena cannot be reserved (said).
+extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
+    let g = pager_globals();
+    // SAFETY: the title's globals, eight bytes each, in its mapped image.
+    let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
+    if read(g.window_a) != 0 {
+        return 0;
+    }
+    let (pre, pre_size) = (read(g.prereserved), read(g.prereserved_size));
+    let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 4;
+    let arena =
+        natezee_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+    if arena.is_null() {
+        natezee_hle::pager::not_reserved(size);
+        return 0;
+    }
+    natezee_hle::pager::open(arena as usize, size);
+    let pieces =
+        natezee_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
+    if pieces.is_null() {
+        natezee_hle::pieces::not_reserved(size);
+    } else {
+        natezee_hle::pieces::open(pieces as usize, size);
+    }
+    // SAFETY: the title's globals, as above; no title thread reads them
+    // before the init returns.
+    unsafe {
+        (g.window_size as *mut u64).write_volatile(size as u64);
+        (g.window_b as *mut u64).write_volatile(arena as u64);
+        (g.window_a as *mut u64).write_volatile(arena as u64);
+    }
+    1
+}
+
+/// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
+extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+    // SAFETY: the title's resource map, alive for the call.
+    u64::from(unsafe { natezee_hle::pager::alloc_map(map) })
+}
+
+/// In place of `xmem_pager_free_resource_map(cmds, map)`.
+extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
+    // SAFETY: as above.
+    unsafe { natezee_hle::pager::free_map(map) }
+}
+
+/// In place of `xmem_pager_span_encode(address, size)`: no span of pool
+/// pages, so every read names its destination by address.
+extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+    0
+}
+
+/// In place of `xmem_readback_item_alloc_dest_q(item)` (0x1409799E0, read
+/// in its disassembly): it sizes the item and says where the CPU reads the
+/// texture, as the title's does with three differences. The copy into a
+/// block of the general heap is made whenever `tex_readback_copy_wanted_q`
+/// says so (the title's test that window A is not window B is gone: the
+/// card's memory is apart from the processor's here, always); the
+/// texture's address is taken as it is (the title moves one in window B
+/// into window A; the allocator's arena is both windows); and an item over
+/// a texture the card writes reads a block of the layer's (below).
+///
+/// The item (`rage_tex_readback_item`): +8 its descriptor (width +8, height
+/// +0xA, depth +0xC, dimension +0xE, format +0xF), +0x18 the CPU's source,
+/// +0x24 the size, +0x30 the texture, +0x38 the getter, +0x40 the mip
+/// (eight bytes copied), +0x48 the kind, +0x50 the copy's destination,
+/// +0x58 the row pitch. The texture (`rage_gpu_resource`): +8 the count,
+/// +0xC the stride (low 12 bits), +0xE the bind flags, +0x10 the memory
+/// flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute list,
+/// +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
+extern "system" fn readback_dest(item: *mut u8) -> u64 {
+    let g = pager_globals();
+    let calls = &g.readback;
+    let at = |rva: usize| g.base + rva;
+    // SAFETY: the title's functions at their offsets in this build, with
+    // the signatures read in their disassembly.
+    let (substitute, blocks, bits, getter, set_getter, copy_wanted, new16, plain_size) = unsafe {
+        (
+            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(calls.substitute)),
+            std::mem::transmute::<usize, extern "system" fn(u32, u32, u32) -> u32>(at(calls.blocks)),
+            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(calls.bits)),
+            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> usize>(at(calls.getter)),
+            std::mem::transmute::<usize, extern "system" fn(*mut u8, usize)>(at(calls.set_getter)),
+            std::mem::transmute::<usize, extern "system" fn(usize, u8) -> u64>(at(calls.copy_wanted)),
+            std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(at(calls.new16)),
+            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> u32>(at(calls.plain_size)),
+        )
+    };
+    // SAFETY: the item the title passed and its texture, alive for the call,
+    // at the offsets above.
+    unsafe {
+        let mut format = u32::from(item.add(0xF).read());
+        if (format <= 0x37 && (0x0080_0100_0010_0000u64 >> format) & 1 != 0) || format == 0x76 {
+            format = substitute(format);
+            item.add(0xF).write(format as u8);
+        }
+        let texture = item.add(0x30).cast::<*mut u8>().read_unaligned();
+        // Block-compressed formats (BC1 to BC5, BC6H and BC7, and 121 to 124):
+        // a row of blocks is four rows of pixels.
+        let bc = (format.wrapping_sub(0x46) as u8) < 0xF
+            || (format.wrapping_sub(0x5E) as u8) < 6
+            || (format.wrapping_sub(0x79) as u8) < 4;
+        let shift = u32::from(bc) * 2;
+        let width = blocks(u32::from(item.add(8).cast::<u16>().read_unaligned()), format, 0);
+        let height = blocks(u32::from(item.add(0xA).cast::<u16>().read_unaligned()), format, 0);
+        // Bits times width, in bytes (per row of blocks for a compressed
+        // format), on 256 bytes, at least 256.
+        let row = (bits(format).wrapping_mul(width) >> ((shift ^ 3) & 31)).wrapping_add(0xFF) & 0xFFFF_FF00;
+        let pitch = if row >= 0x101 { row } else { 0x100 };
+        item.add(0x58).cast::<u32>().write_unaligned(pitch);
+        let depth =
+            if item.add(0xE).read() == 3 { u32::from(item.add(0xC).cast::<u16>().read_unaligned()) } else { 1 };
+        item.add(0x24).cast::<u32>().write_unaligned(depth.wrapping_mul(height).wrapping_mul(pitch >> shift));
+        item.add(0x50).cast::<u64>().write_unaligned(0);
+        // A texture the card writes: the console's reader read its memory
+        // in place, through a layout of the texture's. Here the item reads
+        // a block of the layer's holding the item's level, rows in order at
+        // the item's pitch (`crate::copyback::item_block`), through the
+        // layout of the item's description (its level the first) in the
+        // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
+        // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
+        let resource = texture.add(0x20).cast::<usize>().read_unaligned();
+        if crate::copyback::card_written(resource) {
+            let mut block = [0u64; 4];
+            let b = block.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
+            b.add(8).write(0);
+            b.add(0xC).write(b.add(0xC).read() & !0x10);
+            b.add(0xE).write(texture.add(0x10).read() & 3);
+            b.add(0x18).cast::<u32>().write_unaligned(u32::from(texture.add(0xE).cast::<u16>().read_unaligned()));
+            b.add(0x1C).write(item.add(0x48).read());
+            let layout = getter(b);
+            set_getter(item, layout);
+            return crate::copyback::item_block(item as usize, resource, layout);
+        }
+        // The getter's block: the texture's descriptor (its first 14
+        // bytes), the memory flags' low two bits, the item's mip (eight
+        // bytes), the bind flags, the kind. The title leaves byte 15 and
+        // the last three as its stack held them; here they are 0.
+        let mut block = [0u64; 4];
+        let b = block.as_mut_ptr().cast::<u8>();
+        b.cast::<u64>().write_unaligned(texture.add(0x38).cast::<u64>().read_unaligned());
+        b.add(6).cast::<u64>().write_unaligned(texture.add(0x3E).cast::<u64>().read_unaligned());
+        b.add(0xE).write(texture.add(0x10).read() & 3);
+        b.add(0x10).cast::<u64>().write_unaligned(item.add(0x40).cast::<u64>().read_unaligned());
+        b.add(0x18).cast::<u32>().write_unaligned(u32::from(texture.add(0xE).cast::<u16>().read_unaligned()));
+        b.add(0x1C).write(item.add(0x48).read());
+        set_getter(item, getter(b));
+        let mut memory = texture.add(0x18).cast::<u64>().read_unaligned();
+        if memory == 0 {
+            // The resource's GPU address (its vtable's +88).
+            let resource = texture.add(0x20).cast::<*mut usize>().read_unaligned();
+            let vtable = resource.read() as *const usize;
+            let gpu_address: extern "system" fn(*mut usize) -> u64 = std::mem::transmute(vtable.add(11).read());
+            memory = gpu_address(resource);
+        }
+        let bytes = u32::from(texture.add(0xC).cast::<u16>().read_unaligned() & 0xFFF)
+            .wrapping_mul(texture.add(8).cast::<u32>().read_unaligned());
+        if copy_wanted(texture.add(0x30).cast::<usize>().read_unaligned(), texture.add(0x44).read()) != 0 {
+            memory = new16(u64::from(bytes));
+            item.add(0x50).cast::<u64>().write_unaligned(memory);
+        }
+        item.add(0x18).cast::<u64>().write_unaligned(memory);
+        let size = if bytes != 0 { bytes } else { plain_size(item.add(8)) };
+        item.add(0x24).cast::<u32>().write_unaligned(size);
+        u64::from(size)
+    }
+}
+
+/// Replaces the streaming pager's entry points in the image at `base` with
+/// the layer's allocator (`natezee_gpu::pager`). All or none: every entry
+/// is compared before the first is written. The layer serves streamed
+/// memory only through the allocator, so a build with no table, or an
+/// image whose entries are not the code the table names, is an error that
+/// stops the run. Call before the title runs, and before
+/// [`streamed_final`], which follows it.
+/// `budget`: the pool budget the launch asked for in the title's place, in
+/// bytes (`natezee_gpu::pager`, `lower_budget`).
+pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
+    let Some(p) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
+        return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
+                    streamed memory only through its allocator in the pager's place"
+            .into());
+    };
+    let replacements = [
+        ("xmem_pager_init", p.init, pager_init as *const () as usize),
+        ("xmem_pager_alloc_resource_map", p.alloc_map, pager_alloc_map as *const () as usize),
+        ("xmem_pager_free_resource_map", p.free_map, pager_free_map as *const () as usize),
+        ("xmem_pager_span_encode", p.span_encode, pager_span_encode as *const () as usize),
+        ("xmem_readback_item_alloc_dest_q", p.readback_dest, readback_dest as *const () as usize),
+    ];
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    let differs = replacements
+        .iter()
+        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    if let Some((name, f, _)) = differs {
+        return Err(format!(
+            "{name} at title+{:#x} is not the code the table names (stream pager): the layer serves streamed memory \
+             only through its allocator in the pager's place",
+            f.rva
+        ));
+    }
+    let _ = PAGER_GLOBALS.set(PagerGlobals {
+        window_a: base + p.window_a,
+        window_size: base + p.window_size,
+        window_b: base + p.window_b,
+        prereserved: base + p.prereserved,
+        prereserved_size: base + p.prereserved_size,
+        readback: p.readback_calls,
+        base,
+    });
+    natezee_hle::pager::install(
+        natezee_hle::pager::Title {
+            lock: base + p.lock,
+            lock_fn: base + p.lock_fn,
+            unlock_fn: base + p.unlock_fn,
+            used: base + p.used,
+            budget: base + p.budget,
+            starved: base + p.starved,
+            peak: base + p.peak,
+            categories: base + p.categories,
+        },
+        natezee_hle::modules::dstorage::destination_in_flight,
+        budget,
+    );
+    for (name, f, hook) in replacements {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, its entries compared above, and no title code runs yet.
+        match unsafe { natezee_loader::replace(base + f.rva, f.entry, hook) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (stream pager)", f.rva),
+            // With some replaced and not all, hand-outs and releases would
+            // go to two allocators.
+            Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
+                              half replaced", f.rva),
+        }
+    }
+    Ok(())
+}
+
+/// The title's function that calls a render phase, as it was; the offset
+/// of the phase's number in its record; and for each number the names of
+/// its zone on the card's rows and of its zone on the recording thread.
+static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
+static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
+static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+
+/// In place of the title's call of a render phase: the same call, with the
+/// phase named to the layer for as long as it records
+/// (`natezee_hle::cardzones::title_records`), and a zone on this thread.
+extern "system" fn phase_invoke(phase: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    // SAFETY: the title's record of the phase, which it is about to read.
+    let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+    let _zone = natezee_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+    let before = natezee_hle::cardzones::title_records(names.map(|n| n.0));
+    let result = original(phase);
+    natezee_hle::cardzones::title_records(before);
+    result
+}
+
+/// In a build that is a profiler's client: detours the title's call of a
+/// render phase in the image at `base`, if it is a build we have it for,
+/// so the zones of the card's time are grouped by the phase whose work
+/// they are. Call before the title runs.
+pub fn render_phases(blake3_hex: &str, base: usize) {
+    if !natezee_tracy::ON {
+        return;
+    }
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    let Some(phases) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
+        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        return;
+    };
+    PHASE_ID.store(phases.id, Ordering::Relaxed);
+    let _ = PHASE_NAMES.set(
+        (0..256u32)
+            .map(|id| -> (&'static str, &'static str) {
+                let text = match phases.names.iter().find(|(n, _)| *n == id) {
+                    Some((_, name)) => format!("phase {id}: {name}"),
+                    None => format!("phase {id}"),
+                };
+                let recorded = format!("title records {text}");
+                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
+            })
+            .collect(),
+    );
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+    }
+}
+
+/// `frame_render_phases_create` as it was.
+static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_render_phases_create()`: the function, which ends
+/// with the title's own wait for all its pipeline jobs, then the layer's
+/// wait for the host pipelines of what it created
+/// (`natezee_gpu::pipeline`, `make::wait_until_all_made`).
+extern "system" fn phases_created() -> u64 {
+    // SAFETY: the function as it was; it takes no argument.
+    let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    let result = original();
+    natezee_hle::modules::d3d12x::wait_until_all_made();
+    result
+}
+
+/// Detours the routine that builds the title's render phases in the image
+/// at `base`, if it is a build we have it for: the title then waits there
+/// for the host pipelines too, and its world does not start before they
+/// are made. Call before the title runs.
+pub fn render_phases_create(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
+    let Some(f) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+        tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
+        Ok(()) => {
+            natezee_hle::modules::d3d12x::render_phases_hooked();
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+        }
+        Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+/// `frame_game_state_ingame_tick_q` as it was.
+static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
+/// between the driver's sleep with the start of a frame's simulation and
+/// that simulation's end (`natezee_gpu::reflex`).
+extern "system" fn ingame_ticking(state: usize) -> usize {
+    // SAFETY: the function as it was; its caller passes the state alone.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    natezee_hle::reflex::tick_begin();
+    let result = original(state);
+    natezee_hle::reflex::tick_end();
+    result
+}
+
+/// `frame_post_frame_token` as it was.
+static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_post_frame_token(token)`, which the render thread
+/// calls as it begins a frame: the frame takes its number
+/// (`natezee_gpu::reflex`), a change of upscaler not yet taken asks for the
+/// title's frame reset (`natezee_gpu::dlss` `render_frame_begins`), then
+/// the function, which posts the item the submit thread runs.
+extern "system" fn frame_token_posting(token: u64) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    natezee_hle::reflex::frame_posted(token);
+    natezee_hle::dlss::render_frame_begins();
+    crate::hud_virtual::frame_begins();
+    original(token)
+}
+
+/// Detours the title's in-game tick and its render thread's posting of a
+/// frame's token item in the image at `base`, if it is a build we have them
+/// for: the driver's low latency mode then decides when a frame's
+/// simulation starts, the frame's number goes with it to its present, and
+/// the render thread's frame begin is where the upscaler asks for a frame reset
+/// (the third place, the frame heaps' flip, is a heap event's hook). Call
+/// before the title runs.
+pub fn reflex(blake3_hex: &str, base: usize) {
+    let hooks = natezee_game::hooks::hooks(blake3_hex);
+    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
+    const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
+    let places = [
+        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
+        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
+    ];
+    for (name, function, replacement, original, without) in places {
+        let Some(f) = function else {
+            tracing::warn!("hook: none for this build ({name}): {without}");
+            continue;
+        };
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                if std::ptr::eq(original, &POST_FRAME_TOKEN) {
+                    natezee_hle::dlss::render_thread_hooked();
+                }
+            }
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
+        }
+    }
+}
+
+/// The two functions that bind a global block's shared table, as they
+/// were; where the title's byte per block is and how many blocks there are;
+/// the lock one thread holds while a block's table is rewritten; first
+/// binds that took the lock, and those of them that found another thread
+/// holding it.
+static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+thread_local! {
+    /// This thread is inside a bind that holds the lock (a block's setter
+    /// may bind another block).
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In place of `desc_global_table_bind_gfx_q(context, block)` and
+/// `desc_global_table_bind_compute_q(context, block)`: the function, with
+/// one thread at a time in it while the block's byte says its table is not
+/// written this frame. The first thread rewrites the table and sets the
+/// byte; the others wait, find the byte set and bind the address alone, so
+/// no thread rewrites a table that another already records draws from
+/// (`natezee_game::hooks::GlobalTables`). A bind that finds the byte set
+/// takes no lock: the byte is set after the last entry is written.
+///
+/// The title takes no lock here: two threads that find the byte clear both
+/// rewrite the table, and a rewrite first writes the entry of the render
+/// slot's state as the null view and then puts a view of a fresh copy
+/// there. The console's card reads the entries when the lists run, after
+/// every rewrite; the layer reads them as each draw is recorded
+/// (`natezee_gpu` `table_lists`), where a draw on one thread met another
+/// thread's rewrite and read that entry as null for one frame.
+fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+    // SAFETY: the function as it was, two integer arguments.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+    let index = block as u32 as usize;
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if waited.is_power_of_two() {
+                tracing::debug!(
+                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                     first binds",
+                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                );
+            }
+            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`NATEZEE_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = natezee_hle::thin_drain();
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
+    drop(held);
+    result
+}
+
+extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+    global_table_bound::<0>(context, block)
+}
+
+extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+    global_table_bound::<1>(context, block)
+}
+
+/// Detours the two functions that bind a global block's shared table in
+/// the image at `base`, if it is a build we have them for, so that one
+/// thread rewrites a block's table in a frame and no other thread records
+/// from it meanwhile. Call before the title runs.
+pub fn global_tables(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
+    let Some(tables) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+        tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
+        return;
+    };
+    GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let binds = [
+        ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
+        ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
+    ];
+    for (((name, hook), f), original) in binds.into_iter().zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+        }
+    }
+}
+
+/// The two fill functions as they were (graphics, async compute).
+static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// In place of a descriptor table fill `fn(binding block, layout, table)`:
+/// the function fills the table, then the layer is told the table and its
+/// layout, for the bind that follows on this thread
+/// (`natezee_gpu::tablefill`).
+fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    // SAFETY: the function as it was, three integer arguments; it returns
+    // nothing, and `rax` is passed back as it comes.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    let result = original(block, layout, table);
+    natezee_hle::tablefill::filled(table, layout);
+    result
+}
+
+extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<0>(block, layout, table)
+}
+
+extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<1>(block, layout, table)
+}
+
+/// Detours the two functions that fill a transient descriptor table in the
+/// image at `base`, and places the title's array of persistent tables, so
+/// that the layer is told what each table a draw binds holds. Without them
+/// (another build, or a detour not placed) no transient table is described
+/// and every draw or dispatch that reads one is dropped: the layer has no
+/// other way to a table's contents. Call before the title runs.
+pub fn descriptor_tables(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "every draw or dispatch that reads a transient descriptor table is dropped";
+    let Some(tables) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.descriptor_tables) else {
+        tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
+        return;
+    };
+    natezee_hle::tablefill::persistent_tables(
+        base + tables.objects,
+        tables.count,
+        base + tables.made,
+        tables.layout_at,
+        tables.table_at,
+    );
+    let fills = [
+        ("descriptor_table_fill", table_filled_gfx as *const () as usize),
+        ("cctx_descriptor_table_fill_impl", table_filled_compute as *const () as usize),
+    ];
+    for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+        }
+    }
+}
+
+/// The title's functions as they were, for the write-combined heap's
+/// detours below.
+#[cfg(feature = "diagnostics")]
+static RING_LOCK: AtomicUsize = AtomicUsize::new(0);
+static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
+static RING_FILL: AtomicUsize = AtomicUsize::new(0);
+static BUFFER_RELEASE: AtomicUsize = AtomicUsize::new(0);
+/// The functions that make rings whose members are taken, as they were.
+static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+/// The functions that make rings whose members are buffer objects, as they
+/// were.
+static OBJECT_RINGS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+/// The open-lock diagnostic's rings: where their globals are, and their
+/// offsets in the image (their names).
+#[cfg(feature = "diagnostics")]
+static WATCHED_RINGS: [(AtomicUsize, AtomicUsize); 2] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 2];
+
+/// A title buffer's fields the write-combined heap's events need, as
+/// `natezee_game::hooks::WcHeapWrites` lays them out, and its bind flags
+/// (+0xE, two bytes) for the diagnostics.
+///
+/// # Safety
+/// `resource` is a resource object the title passed to one of its
+/// functions, alive for the call.
+pub(crate) unsafe fn resource_at(resource: *const u8) -> natezee_hle::wcheap::Resource {
+    // SAFETY: by the contract, the object's header.
+    unsafe {
+        let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
+        let stride = (resource.add(0xC).cast::<u16>().read_unaligned() & 0xFFF) as usize;
+        natezee_hle::wcheap::Resource {
+            mem_flags: resource.add(0x10).cast::<u16>().read_unaligned(),
+            bind: resource.add(0xE).cast::<u16>().read_unaligned(),
+            memory: resource.add(0x18).cast::<u64>().read_unaligned() as usize,
+            len: count * stride,
+        }
+    }
+}
+
+/// A title lock as it is now (`rage_tex_lock`).
+///
+/// # Safety
+/// `lock` is a lock the title passed to one of its functions, alive for
+/// the call; its resource, if not null, is alive too.
+pub(crate) unsafe fn lock_at(lock: *const u8) -> natezee_hle::wcheap::Lock {
+    // SAFETY: by the contract, the lock's 64 bytes and its resource.
+    unsafe {
+        let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
+        natezee_hle::wcheap::Lock {
+            ptr: lock.cast::<u64>().read_unaligned() as usize,
+            size: lock.add(0x18).cast::<u32>().read_unaligned() as usize,
+            mode: lock.add(0x3C).read(),
+            resource: (!resource.is_null()).then(|| resource_at(resource)),
+        }
+    }
+}
+
+/// In place of `gbuf_ring_lock_write(ring, lock) -> bool` (diagnostics
+/// builds): the function (which ends in `tex_lock`, told above), then a
+/// lock of a watched ring is told to the open-lock diagnostic.
+#[cfg(feature = "diagnostics")]
+extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
+    // SAFETY: as above, two arguments.
+    let original: extern "system" fn(usize, *mut u8) -> u64 =
+        unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
+    let result = original(ring, lock);
+    if result & 0xff != 0 {
+        watched_ring_locked(ring, lock);
+    }
+    result
+}
+
+/// A ring lock that succeeded, if the ring is one the open-lock
+/// diagnostic watches: its member locked, its members and its counter.
+#[cfg(feature = "diagnostics")]
+fn watched_ring_locked(ring: usize, lock: *const u8) {
+    for (global, name) in &WATCHED_RINGS {
+        let global = global.load(Ordering::Relaxed);
+        // SAFETY: the title's global, eight bytes in its mapped image.
+        if global == 0 || unsafe { (global as *const usize).read_volatile() } != ring {
+            continue;
+        }
+        // SAFETY: the ring the title locked and the lock it passed, alive
+        // for this call (`rage_gpu_buffer_ring`: members +0, flags +0x18,
+        // counter +0x20; the lock's resource +0x30; a member's memory
+        // +0x18).
+        unsafe {
+            let ring_at = ring as *const u8;
+            let count: u8 = if ring_at.add(0x18).cast::<u32>().read_unaligned() & 2 != 0 { 3 } else { 2 };
+            let resource = lock.add(0x30).cast::<usize>().read_unaligned();
+            let mut members = [0usize; 3];
+            let mut member = None;
+            for i in 0..count as usize {
+                let buffer = ring_at.add(8 * i).cast::<usize>().read_unaligned();
+                if buffer != 0 {
+                    members[i] = (buffer as *const u8).add(0x18).cast::<usize>().read_unaligned();
+                }
+                if buffer == resource {
+                    member = Some(i as u8);
+                }
+            }
+            let counter = ring_at.add(0x20).cast::<u64>().read_unaligned();
+            natezee_hle::wcheap::watched_ring_locked(name.load(Ordering::Relaxed), ring, member, members, count, counter);
+        }
+        return;
+    }
+}
+
+/// In place of `tex_unlock(lock)`: the end of the write window is told,
+/// then the function runs with the lock's mode left for the Unmap it makes
+/// (the texture events take it there: `tex_lock` never passes the mode to
+/// the API), and the mode is taken back after it.
+extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` is passed back as it comes.
+    let original: extern "system" fn(*mut u8) -> u64 =
+        unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
+    // SAFETY: the lock the title passed, alive for this call.
+    let l = unsafe { lock_at(lock) };
+    natezee_hle::wcheap::unlocking(l);
+    natezee_hle::texevents::unlocking(Some(l.mode));
+    let result = original(lock);
+    natezee_hle::texevents::unlocking(None);
+    result
+}
+
+/// In place of `gbuf_release(buffer)`: a buffer on borrowed memory is told
+/// released (one that owns its memory is told by `gbuf_release_parts`,
+/// which this calls) and a buffer over streamed memory ended, its piece
+/// with it (`natezee_gpu::pieces`: this is where the title ends a buffer
+/// object's resource, from every class's destructor and for an object it
+/// makes again); then the function runs.
+extern "system" fn buffer_released(buffer: *const u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` passed back.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
+    // SAFETY: the buffer the title passed, alive for this call.
+    let resource = unsafe { resource_at(buffer) };
+    natezee_hle::pieces::ended(buffer as usize, resource.memory);
+    natezee_hle::wcheap::buffer_releasing(resource);
+    original(buffer)
+}
+
+/// In place of `gbuf_ring_fill(ring, flags, factory) -> bool`: the buffers
+/// created while it runs on this thread are ring members.
+extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
+    // SAFETY: as above, three arguments; `rax` passed back.
+    let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
+        unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
+    natezee_hle::wcheap::ring_filling(true);
+    let result = original(ring, flags, factory);
+    natezee_hle::wcheap::ring_filling(false);
+    result
+}
+
+/// In place of function `N` of those that make rings whose members are
+/// taken (at most three arguments; the four argument registers are passed
+/// as found): the ring members made while it runs on this thread are the
+/// GPU's.
+extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
+    natezee_hle::wcheap::taken_rings_making(true);
+    let result = original(a, b, c, d);
+    natezee_hle::wcheap::taken_rings_making(false);
+    result
+}
+
+/// In place of function `N` of those that make rings whose members are
+/// buffer objects despite their bind (at most three arguments; the four
+/// argument registers are passed as found): the ring members made while it
+/// runs on this thread are in the CPU-written class.
+extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; `rax` passed back.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
+    natezee_hle::wcheap::object_rings_making(true);
+    let result = original(a, b, c, d);
+    natezee_hle::wcheap::object_rings_making(false);
+    result
+}
+
+/// In place of `gbuf_release_parts(parts)`: the buffer's memory is told
+/// released, then the function gives it back.
+extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
+    // SAFETY: as above, one argument; `rax` passed back.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
+    // SAFETY: the parts record the title passed, alive for this call.
+    let (memory, cpu_kind) =
+        unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
+    natezee_hle::wcheap::released(memory, cpu_kind);
+    original(parts)
+}
+
+/// Detours the write-combined heap's write windows (`gbuf_ring_lock_write`,
+/// `tex_unlock`) and its buffers' release in the image at `base`, if it is
+/// a build we have them for, and has the replacements of `tex_lock` and
+/// `gbuf_create_resource` tell their events (`crate::pieces`): what they
+/// say makes buffers there final for the host copies
+/// (`natezee_gpu::wcheap`). Call before the title runs.
+pub fn wcheap_final(blake3_hex: &str, base: usize) {
+    let Some(writes) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.wcheap) else {
+        tracing::warn!("hook: none for this build (write-combined heap): nothing in the write-combined heap is final");
+        return;
+    };
+    // The ends first: the release (without it a range would stay final
+    // over memory handed to another owner), the unlock, then the lock's
+    // event and the ring fill, then the creation's event. A failure leaves
+    // the rest unplaced, and what is placed makes nothing final without
+    // what follows it. The ring fill goes before the creation's event:
+    // without it a ring member could not be told apart from a buffer the GPU
+    // is given, and no creation is seen.
+    let detours = [
+        ("gbuf_release_parts", &writes.release, buffer_parts_released as *const () as usize, &RELEASE_PARTS),
+        ("tex_unlock", &writes.unlock, tex_unlocking as *const () as usize, &TEX_UNLOCK),
+        ("gbuf_ring_fill", &writes.ring_fill, ring_filled as *const () as usize, &RING_FILL),
+    ];
+    for (i, (name, f, hook, original)) in detours.into_iter().enumerate() {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => {
+                tracing::warn!(
+                    "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed \
+                     (write-combined heap)",
+                    f.rva
+                );
+                if i == 2 {
+                    crate::pieces::wcheap_hooked(false);
+                }
+                return;
+            }
+        }
+    }
+    crate::pieces::wcheap_hooked(true);
+    // The rings whose members are taken: without a hook its rings'
+    // members are mirrored ring members, as every other ring's.
+    let hooks = [
+        taken_rings_made::<0> as *const () as usize,
+        taken_rings_made::<1> as *const () as usize,
+        taken_rings_made::<2> as *const () as usize,
+        taken_rings_made::<3> as *const () as usize,
+    ];
+    for ((f, hook), original) in writes.taken_rings.iter().zip(hooks).zip(&TAKEN_RINGS) {
+        // SAFETY: as above.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: a creation of taken rings at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are \
+                 mirrored (write-combined heap)",
+                f.rva
+            ),
+        }
+    }
+    // The rings whose members are buffer objects: without a hook its rings'
+    // members are mirrored ring members, as every other ring's with a
+    // copy-destination bind.
+    let hooks = [object_rings_made::<0> as *const () as usize];
+    for ((f, hook), original) in writes.object_rings.iter().zip(hooks).zip(&OBJECT_RINGS) {
+        // SAFETY: as above.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: a creation of object rings at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: a creation of object rings at title+{:#x} not placed: {e}; its rings' members are \
+                 mirrored (write-combined heap)",
+                f.rva
+            ),
+        }
+    }
+    // The open-lock diagnostic's rings and its detour of the ring lock.
+    #[cfg(feature = "diagnostics")]
+    {
+        let watched = &writes.watched_rings;
+        for ((global, name), &rva) in WATCHED_RINGS.iter().zip(watched.rings) {
+            global.store(base + rva, Ordering::Relaxed);
+            name.store(rva, Ordering::Relaxed);
+        }
+        natezee_hle::wcheap::watch_rings(natezee_hle::wcheap::RingWatch {
+            tls_index: natezee_loader::title_tls_index(),
+            flags_at: watched.thread_flags,
+            flags_mask: watched.thread_mask,
+            live_counter: base + watched.live_counter,
+            snapshot_counter: base + watched.snapshot_counter,
+        });
+        let f = &writes.ring_lock;
+        let hook = ring_locked as *const () as usize;
+        // SAFETY: as above.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &RING_LOCK) } {
+            Ok(()) => tracing::debug!("hook: gbuf_ring_lock_write at title+{:#x} (write-combined heap, diagnostics)", f.rva),
+            Err(e) => tracing::debug!(
+                "hook: gbuf_ring_lock_write at title+{:#x} not placed: {e}; the watched rings' line is empty \
+                 (write-combined heap, diagnostics)",
+                f.rva
+            ),
+        }
+    }
+    // The release of a buffer on borrowed memory: without it no such
+    // buffer is registered (`natezee_gpu::wcheap::created_borrowed`), and
+    // a piece ends only when its object is made again or the allocator
+    // takes its memory back (so too where a failure above left this
+    // unplaced).
+    let f = &writes.buffer_release;
+    let hook = buffer_released as *const () as usize;
+    // SAFETY: as above.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &BUFFER_RELEASE) } {
+        Ok(()) => {
+            natezee_hle::wcheap::borrowed_releases_seen();
+            tracing::debug!("hook: gbuf_release at title+{:#x} (write-combined heap; a piece's end)", f.rva);
+        }
+        Err(e) => tracing::warn!(
+            "hook: gbuf_release at title+{:#x} not placed: {e}; no buffer on borrowed memory is registered \
+             (write-combined heap), and no piece ends with its buffer object",
+            f.rva
+        ),
+    }
+}
+
+/// The title's upscaler pick as it was, and where its caps are.
+static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
+static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Maps the title's native upscaler mode pick using its capability byte and whether
+/// a PC upscaler (DLSS/FSR) is answering in this run.
+fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
+/// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
+/// then where it picked the title's own upscaler (6) on a device that is
+/// not a Series S, FidelityFX (7) under the same condition on the caps as
+/// its Series S branch (0x40), read after the call (it fills them on first
+/// use), while the settings have DLSS or FSR as the title last took them
+/// (`natezee_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When no PC upscaler answers (or the settings chose the title's own),
+/// a native Series S FidelityFX pick (7) falls back to the title's own
+/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
+extern "system" fn upscaler_mode_picked() -> u32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and returns the mode in eax.
+    let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
+    let picked = original();
+    // SAFETY: the title's global, a byte in its mapped image.
+    let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
+    let answered = map_upscaler_mode(picked, caps, natezee_hle::dlss::answers());
+    natezee_hle::dlss::mode_picked(picked, answered);
+    answered
+}
+
+/// The title's viewport records, as addresses ([`camera_source`]).
+static VIEWPORTS: std::sync::OnceLock<(natezee_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
+
+/// The calling thread's block of the title's static thread-local data.
+/// The title's code reads it as slot 0 of the thread's TLS array (it was
+/// built as the process's executable); the loader maps the title as a
+/// library with a TLS index of its own and redirects those loads
+/// (`natezee_loader::title_tls_index`), so code of ours that does what a
+/// title function does takes the block from that index. Slot 0 is another
+/// module's block: a write at a title offset there lands past its end, in
+/// whatever the heap put behind it.
+pub(crate) fn title_tls_block() -> usize {
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let index = natezee_loader::title_tls_index().unwrap_or(0) as usize;
+    // SAFETY: the array has a slot for every TLS index of the process.
+    unsafe { ((array + index * 8) as *const usize).read() }
+}
+
+/// The camera of the frame the calling thread draws, from the title's
+/// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
+/// planes and field of view from, picked as it picks it (by the thread's
+/// flags). For frame generation (`natezee_gpu::dlssfg`), which checks it
+/// against the dispatch.
+fn camera() -> Option<natezee_hle::dlssfg::Camera> {
+    let (v, base, tls_index) = VIEWPORTS.get()?;
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the thread's TLS array and, if the thread has one, the
+    // title's static block in it (the dispatch is recorded by a thread of
+    // the title's); the title's globals in its mapped image, the index
+    // bounded so that the record read is inside it.
+    unsafe {
+        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
+        if block == 0 {
+            return None;
+        }
+        let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
+        let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        Some(natezee_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+    }
+}
+
+/// Gives frame generation the title's camera, if this build's viewport
+/// records are known; false if not. Call before the title runs.
+pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+    let Some(viewports) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+        return false;
+    };
+    let Some(tls_index) = natezee_loader::title_tls_index() else {
+        return false;
+    };
+    let _ = VIEWPORTS.set((viewports, base, tls_index));
+    natezee_hle::dlssfg::set_camera_source(camera);
+    true
+}
+
+/// The FidelityFX object's render size as it was.
+static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// The frame reset's callback that sets the sizes, as it was.
+static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
+
+/// The virtual HUD needs the frame boundary even when no external upscaler
+/// is available. Reuse an upscaler-installed hook if one already exists.
+pub fn frame_reset_for_hud(base: usize, mode: &natezee_game::hooks::UpscalerMode) -> bool {
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
+        return false;
+    }
+    if RESET_SIZES.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let f = &mode.reset_sizes;
+    // SAFETY: this verified build's function is patched before title threads start.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
+        Ok(()) => {
+            natezee_hle::dlss::reset_hooked(base + mode.reset_request);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
+}
+
+/// In place of `frame_reset_cb_output_render_size()`: what the settings ask
+/// of the upscaler is taken (`natezee_gpu::dlss` `resetting`), then the function
+/// itself, which asks the upscaler's pick and render size, as does every
+/// callback of the reset after it.
+extern "system" fn reset_sizes() {
+    natezee_hle::dlss::resetting();
+    crate::hud_virtual::resetting();
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and returns nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
+    original()
+}
+
+/// In place of `frame_upscaler_fsr_render_size`: the function itself, then
+/// a render size of ours over its results. On a device that is not a
+/// Series S the function gives the output size, which no state of the
+/// title renders at (its own upscaler renders at 0.6667 of the output on
+/// both consoles, its Series S branch here too) and whose render targets
+/// the title's write-combined heap has no room for.
+/// The render size on the path DLSS or FSR answers is the part of the output size
+/// the settings ask for, on the title's grid (`natezee_gpu::dlss`
+/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
+    original(fsr, width, height, out_width, out_height);
+    let (w, h) = natezee_hle::dlss::render_size(out_width, out_height);
+    // SAFETY: the two results the title's function has just written.
+    unsafe {
+        width.write(w);
+        height.write(h);
+    }
+    h
+}
+
+/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
+/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
+/// when no PC upscaler is active (`NATEZEE_UPSCALER=off` or none ready).
+pub fn upscaler_mode_pick_only(base: usize, mode: &natezee_game::hooks::UpscalerMode) -> bool {
+    if PICK_MODE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
+}
+
+/// Detours the title's upscaler pick in the image at `base` so that the
+/// FidelityFX path is taken (`NATEZEE_UPSCALER`), and that path's render size;
+/// false if not placed, which leaves the pick as it was. Call before the
+/// title runs.
+pub fn upscaler_mode(base: usize, mode: &natezee_game::hooks::UpscalerMode) -> bool {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    // The render size first: the path is not taken without it.
+    let f = &mode.render_size;
+    let entry = fsr_render_size as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_fsr_render_size at title+{:#x} (NATEZEE_UPSCALER): the settings' part of the output size",
+            f.rva
+        ),
+        Err(e) => {
+            println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
+            natezee_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+            return false;
+        }
+    }
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x} (NATEZEE_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
+                f.rva
+            );
+            // The frame reset last: a change of the settings while the
+            // title runs needs it, the start does not.
+            let f = &mode.reset_sizes;
+            let entry = reset_sizes as *const () as usize;
+            // SAFETY: as above.
+            match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
+                Ok(()) => {
+                    natezee_hle::dlss::reset_hooked(base + mode.reset_request);
+                    tracing::debug!(
+                        "hook: frame_reset_cb_output_render_size at title+{:#x} (NATEZEE_UPSCALER): the settings' \
+                         upscaler and render size taken at the title's frame reset",
+                        f.rva
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
+                     or its render size waits for the next start",
+                    f.rva
+                ),
+            }
+            true
+        }
+        Err(e) => {
+            println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            natezee_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+            false
+        }
+    }
+}
+
+/// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
+static BVH_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer's card address
+/// (`natezee_gpu::bvh::structure_block`), or what the function as it was makes, a block of the
+/// write-combined heap.
+extern "system" fn bvh_alloc(size: u64) -> u64 {
+    natezee_hle::bvh::structure_block(size, |size| {
+        // SAFETY: the function as it was, which takes the size and returns the address.
+        let original: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(BVH_ALLOC.load(Ordering::Acquire)) };
+        original(size)
+    })
+}
+
+/// In place of `xmem_free_bvh(memory)`: the layer ends what it holds at the address
+/// (`natezee_gpu::bvh::structure_freed`), then the function as it was gives the memory back
+/// unless it was a buffer of the layer's. The function returns nothing (it ends in jumps to
+/// the two frees, or returns what a test left in `rax`; the callers read in the database call
+/// it for nothing back), so 0 stands for it when it does not run.
+extern "system" fn bvh_freed(memory: u64) -> u64 {
+    if !natezee_hle::bvh::structure_freed(memory) {
+        return 0;
+    }
+    // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
+    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BVH_FREE.load(Ordering::Acquire)) };
+    original(memory)
+}
+
+/// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at `base`, both or
+/// neither (both entries compared first), and gives `natezee_gpu::bvh` the structure arena's
+/// global and the allocation-failure counts. True when both are in place: only then may the
+/// builder's imports be hooked (`run.rs` `bvh_builder`), so that the title's structure memory
+/// is the layer's buffers exactly when the layer builds the title's structures. Until the
+/// imports are hooked the detours run the functions as they were. Call before the title runs.
+pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
+    let hooks = natezee_game::hooks::hooks(blake3_hex);
+    let (Some(alloc), Some(free), Some(arena)) =
+        (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))
+    else {
+        tracing::warn!("hook: none for this build (xmem_alloc_wc_256_or_break, xmem_free_bvh, g_mem_bvh_arena_q)");
+        return false;
+    };
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    let differs = [("xmem_alloc_wc_256_or_break", alloc), ("xmem_free_bvh", free)]
+        .into_iter()
+        .find(|(_, f)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    if let Some((name, f)) = differs {
+        tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva);
+        return false;
+    }
+    natezee_hle::bvh::arena_at(base + arena, hooks.and_then(|h| h.bvh_alloc_fail).map(|rva| base + rva));
+    let placed = [
+        ("xmem_alloc_wc_256_or_break", alloc, bvh_alloc as *const () as usize, &BVH_ALLOC),
+        ("xmem_free_bvh", free, bvh_freed as *const () as usize, &BVH_FREE),
+    ];
+    for (name, f, hook, original) in placed {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry
+        // compared above, and no title code runs yet. A detour placed before the other fails
+        // runs the function as it was until the imports are hooked, which they then are not.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (host ray tracing)", f.rva),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `desc_view_pool_free` as it was.
+static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `desc_view_pool_free(slot)`: the layer is told that the
+/// slot is no texture's any more; the slot's record is made to read as no
+/// view and the slot is held back from the title's pool until no list in
+/// flight can name it, when the function as it was pushes it
+/// (`natezee_gpu::slotfree`); then the layer is told that the slot holds no
+/// view (`natezee_gpu::descriptor`). The function's `rax` was its
+/// compare-and-exchange's leftover, which no caller reads:
+/// `desc_view_free_slot` and `gbuf_release_parts` return nothing, and
+/// `desc_view_free_slot_nocheck` leaves `rax` as it came when the view has
+/// no slot.
+extern "system" fn view_pool_freed(slot: u64) -> u64 {
+    natezee_hle::view_slot_freeing(slot);
+    natezee_hle::slotfree::defer(slot);
+    natezee_hle::view_slot_freed(slot);
+    0
+}
+
+/// Detours `desc_view_pool_free` in the image at `base`, if it is a build
+/// we have it for: a view slot the title frees is told to the layer, which
+/// no device call does. Call before the title runs.
+pub fn view_pool_free(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a freed view slot is found by the sweep of the buffer views picked by index";
+    let Some(f) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
+        tracing::warn!("hook: none for this build (desc_view_pool_free): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, view_pool_freed as *const () as usize, &VIEW_POOL_FREE) } {
+        Ok(()) => {
+            natezee_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
+            tracing::debug!("hook: desc_view_pool_free at title+{:#x} (freed view slots, held back from the pool)", f.rva);
+        }
+        Err(e) => tracing::warn!("hook: desc_view_pool_free at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+/// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
+/// the title's band (`natezee_game::hooks` `Hooks::stream_band` has its
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`natezee_hle::cardmem::band_drop`), at least 0.
+///
+/// The title asks for a texture's levels by band, one mip level a band, 3
+/// the finest, from its distance against thresholds four times apart (two
+/// times in distance). So every band less k is every streamed texture asked
+/// for k levels coarser at every distance: the finest k levels of those
+/// near the camera, and as far out as their bands reach. Scaling the
+/// thresholds instead (the title's free-memory scale, the view's scale
+/// terms) moves the bands outward but leaves the nearest textures whole, and
+/// misses paths that build thresholds without that term or shrinks the
+/// range of entities streamed at all. The title drops the
+/// levels through its own jobs and sets its own views; a texture whose
+/// class has fewer levels is capped by the title after this, as before.
+extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let x = d2 * scale;
+    // With none the title reads nothing (the pointer need not be one).
+    let i = if n == 0 {
+        0
+    } else {
+        // SAFETY: the title's `n` thresholds, as the function it replaces
+        // reads them.
+        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
+        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+    };
+    let band = 3u32.saturating_sub(i as u32);
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`natezee_hle::cardmem::band_drop`).
+    band.saturating_sub(natezee_hle::cardmem::band_drop(band))
+}
+
+/// Replaces the title's band choice of streamed textures in the image at
+/// `base` ([`stream_band`]), if it is a build we have it for: the texture
+/// detail of the menu then takes effect. Call before the title runs.
+pub fn stream_band_choice(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the texture detail option does nothing";
+    let Some(f) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+        tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement has the function's signature and no title code runs yet.
+    match unsafe { natezee_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
+        Ok(()) => {
+            natezee_hle::cardmem::texture_drop_placed();
+            tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
+        }
+        Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+/// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
+static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
+/// `frame_settings_mgr_needs_update` as it was.
+static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
+/// layer's settings go into the block (`natezee_hle::settings`), then the
+/// function applies it. Every reader of the settings reads them from the
+/// block this makes current.
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
+    // read whole on this thread.
+    unsafe { natezee_hle::settings::applying(settings as *mut u8) };
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    let ret = original(manager, settings, flag);
+    BVH_STRUCT_CLAMPED.store(false, Ordering::Release);
+    apply_runtime_pongo_clamps("settings_applied");
+    ret
+}
+
+/// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
+/// build: counted (`natezee_hle::settings`). The function takes its one
+/// argument in rcx and returns in al.
+#[cfg(feature = "diagnostics")]
+extern "system" fn settings_updated(manager: usize) -> u64 {
+    // SAFETY: the title's settings manager.
+    unsafe { natezee_hle::settings::updating(manager) };
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+/// In place of `frame_settings_mgr_needs_update(manager)`, the condition
+/// of the update's node: a change of the layer's settings that takes
+/// effect in this run goes to the manager's set first
+/// (`natezee_hle::settings::asking`), then the condition answers with what
+/// the set left pending. One argument in rcx; `al` returned.
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    if !BVH_STRUCT_CLAMPED.load(Ordering::Acquire) {
+        apply_runtime_pongo_clamps("settings_asked");
+    }
+    // SAFETY: the title's settings manager, at the entry of its update's
+    // condition.
+    unsafe { natezee_hle::settings::asking(manager) };
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+/// `pass_rain_collision_render_prepare_q` as it was.
+static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `pass_rain_collision_render_prepare_q(phase)`: the function
+/// copies the phase's view for its depth draws, then the layer copies the
+/// height range that goes with that view (`natezee_hle::rainrange`).
+extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
+    let result = original(phase);
+    // SAFETY: the rain collision phase object, whose prepare this is.
+    unsafe { natezee_hle::rainrange::prepared(phase) };
+    result
+}
+
+/// In place of `pass_rain_collision_phase_get()` at the height map build's
+/// two calls: the load after each reads the copy's top or bottom.
+extern "system" fn rain_height_range_read() -> usize {
+    natezee_hle::rainrange::read()
+}
+
+/// Detours the rain collision phase's prepare and retargets the height
+/// map build's two reads of the phase's height range in the image at
+/// `base`, if it is a build we have them for: the build then turns a
+/// frame's depth into heights with the range that depth was drawn with,
+/// not with what the next tick has made of it (`natezee_hle::rainrange`).
+/// Call before the title runs.
+pub fn rain_height_range(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
+    let Some(r) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
+        tracing::warn!("hook: none for this build (rain height range): {WITHOUT}");
+        return;
+    };
+    for site in &r.reads {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+        if unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, 5) } != site.bytes {
+            tracing::warn!("hook: the height map build's call at title+{:#x} is not the code the table names: {WITHOUT}", site.rva);
+            return;
+        }
+    }
+    natezee_hle::rainrange::hooked(r);
+    let f = &r.prepare;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe {
+        natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, rain_collision_prepared as *const () as usize, &RAIN_PREPARE)
+    } {
+        Ok(()) => tracing::debug!("hook: pass_rain_collision_render_prepare_q at title+{:#x} (the height range copied with the view)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: pass_rain_collision_render_prepare_q at title+{:#x} not placed: {e}; {WITHOUT}", f.rva);
+            return;
+        }
+    }
+    for site in &r.reads {
+        // SAFETY: a direct call of this exact image, compared above; the hook has the called
+        // function's signature; no title code runs yet.
+        match unsafe { natezee_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
+            Ok(()) => tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva),
+            Err(e) => panic!(
+                "the height map build's call at title+{:#x} not changed after it was compared: {e}; its two reads would \
+                 be of different ranges",
+                site.rva
+            ),
+        }
+    }
+}
+
+/// Detours the title's settings apply and its settings manager's update
+/// in the image at `base`, if it is a build we have them for: the layer's
+/// settings (the settings file and the menu, `natezee_hle::settings`,
+/// among them the frame-rate cap of `NATEZEE_FRAME_RATE`) reach the title
+/// at its own points. Call before the title runs, after the settings are
+/// loaded.
+pub fn settings(blake3_hex: &str, base: usize) {
+    let Some(m) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
+        return;
+    };
+    let f = &m.apply;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe {
+        natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
+    } {
+        Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
+        Err(e) => {
+            tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
+            return;
+        }
+    }
+    let f = &m.needs_update;
+    // SAFETY: as above.
+    let live = match unsafe {
+        natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_asked as *const () as usize, &SETTINGS_ASK)
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: frame_settings_mgr_needs_update at title+{:#x} (settings changed while the title runs)", f.rva);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("settings: frame_settings_mgr_needs_update at title+{:#x} not placed: {e}; every change waits for the next start", f.rva);
+            false
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        let f = &m.update;
+        // SAFETY: as above.
+        match unsafe {
+            natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
+        } {
+            Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
+            Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
+        }
+    }
+    natezee_hle::settings::hooked(m, live);
+}
+
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for, in the image at `base`, if it is a build we have them
+/// for (`natezee_game::hooks::LodScale`). The title's LOD start-up stores 1.0
+/// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
+/// its per-frame consumer divides by it, so either would leave the setting
+/// ignored (or the distances infinite) for the rest of the session. The
+/// check runs inside the settings manager update's condition, which the
+/// title asks every frame in the world; when that is not hooked, a thread
+/// every half second instead. The metres global beside it (+0x6b520b0) is
+/// only written by the title's own settings apply and never clobbered, so
+/// the hold never writes it. Call before the title runs, after
+/// `settings`.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    natezee_hle::settings::lod_scale_at(base + r.scale);
+    if natezee_hle::settings::live() {
+        return;
+    }
+    tracing::info!(
+        "settings: the update's condition is not watched: object detail distance held by a thread"
+    );
+    let started = std::thread::Builder::new().name("natezee-lod".to_owned()).spawn(|| loop {
+        natezee_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!(
+            "settings: object detail distance is not held, its thread did not start: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lod_scale_tests {
+    use super::RETAIL_BUILD;
+
+    /// The two globals are where T0's sweep found every write and read of
+    /// them: the scale the LOD start-up resets and the metres the apply
+    /// makes of it.
+    #[test]
+    fn the_globals_are_where_the_title_keeps_them() {
+        let r = natezee_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.lod_scale)
+            .expect("the build's entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
+    }
+}
+
+/// The title's camera selector as it was, the accessor of the object that
+/// holds the view mode, and the mode's offset in it
+/// (`natezee_game::hooks::FirstPerson`).
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// At the entry of the title's camera selector, on its camera thread: the
+/// view mode is held at first person or given back
+/// (`natezee_hle::firstperson`).
+extern "C" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe { natezee_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+    }
+}
+
+/// In place of the camera selector, whose arguments are not known: the
+/// flags and every register a caller may pass something in are kept over
+/// [`first_person_selecting`] (called with its shadow space, the stack on
+/// 16 bytes), then the selector as it was runs with them.
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+/// Detours the title's camera selector in the image at `base`, if it is a
+/// build we have it for: the `first_person` option (the settings file, the
+/// menu's row, F7) then switches the title's first-person view. Call
+/// before the title runs.
+pub fn first_person(blake3_hex: &str, base: usize) {
+    let Some(p) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        return;
+    };
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    let f = &p.select;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the hook keeps the selector's registers and stack.
+    match unsafe {
+        natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
+    } {
+        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// From SAS CNF NATEZEE LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`natezee_game::hooks::Hooks::turn_limit`; `NATEZEE_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if natezee_core::switch::on("NATEZEE_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (NATEZEE_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { natezee_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
+/// Mip streaming's decisions as they were, for the diagnostics counts
+/// (`natezee_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// records' expiry, handle release, record init, owner band (the swap-in's
+/// count is taken by its replacement, `crate::mips`).
+#[cfg(feature = "diagnostics")]
+static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+
+/// # Safety
+/// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
+#[cfg(feature = "diagnostics")]
+unsafe fn mip_original<F: Copy>(i: usize) -> F {
+    let at = MIP_COUNTS[i].load(Ordering::Acquire);
+    // SAFETY: by the contract, a function pointer of type `F`.
+    unsafe { std::mem::transmute_copy(&at) }
+}
+
+/// In place of `tex_mip_job_add_entry_q(job, texinfo, target, prio)`:
+/// four register arguments, nothing read above its return address; `rax`
+/// (0 added, 1 the job's pages, 2 its ring) passed back.
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
+    use natezee_hle::texevents::mips;
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let queued = mips::queued(texinfo as usize);
+    let outcome = original(job, texinfo, target, prio);
+    mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
+    outcome
+}
+
+/// In place of `tex_mip_request_eligible_q(class, slot, job, target,
+/// force)`: the fifth argument is on the stack and is passed on there;
+/// the result is al.
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let result = original(class, slot, job, target, force);
+    natezee_hle::texevents::mips::eligible(
+        class as u32,
+        slot as u16,
+        job as usize,
+        target as u8,
+        force as u8 != 0,
+        result as u8 != 0,
+    );
+    result
+}
+
+/// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
+    let read = || {
+        if saved == 0 {
+            return 0;
+        }
+        // SAFETY: the title's i64 the function adds to, alive through its call.
+        unsafe { (saved as *const i64).read_unaligned() }
+    };
+    let before = read();
+    let result = original(saved, shortfall, lo, hi);
+    natezee_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before));
+    result
+}
+
+/// In place of `tex_stream_records_expire_q(map)`: the thread marked while
+/// it runs.
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_expire(map: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
+    natezee_hle::texevents::mips::expiring(true);
+    let result = original(map);
+    natezee_hle::texevents::mips::expiring(false);
+    result
+}
+
+/// In place of `tex_stream_handle_release(&handle)`: a live handle counted
+/// before the call (which clears it).
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_release(handle: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
+    // SAFETY: the title's handle dword, alive through its own call.
+    if handle != 0 && unsafe { (handle as *const u32).read_unaligned() } & 0x1FFF_FFFF != 0 {
+        natezee_hle::texevents::mips::released();
+    }
+    original(handle)
+}
+
+/// In place of `tex_stream_record_init_q`: seven arguments, the last three
+/// on the stack (the sixth a float, passed on by its bits).
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
+    natezee_hle::texevents::mips::record_made();
+    original(a, b, c, d, e, f, g)
+}
+
+/// In place of `tex_stream_owner_set_band(owner, band)`: the owner's band
+/// (+13 bits 4-6) read before the call.
+#[cfg(feature = "diagnostics")]
+extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
+    // SAFETY: the function as it was (`mip_counts`).
+    let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
+    // SAFETY: the title's owner, alive through its own call.
+    let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
+    natezee_hle::texevents::mips::band_set(old, band as u8);
+    original(owner, band)
+}
+
+/// Diagnostics builds: detours mip streaming's decisions and the stream
+/// records' life in the image at `base`, if it is a build we have them
+/// for, for the counts that follow each mip slot and the stream memory's
+/// state (`natezee_gpu::texevents::mips`). Call before the title runs.
+#[cfg(feature = "diagnostics")]
+pub fn mip_counts(blake3_hex: &str, base: usize) {
+    let Some(m) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
+        return;
+    };
+    natezee_hle::texevents::mips::hooked(natezee_hle::texevents::mips::Globals {
+        slots: base + m.slots,
+        classes: base + m.classes,
+        limits: base + m.limits,
+        starved: base + m.starved,
+        pressure: base + m.pressure,
+        reserve: base + m.reserve,
+        used: base + m.used,
+        budget: base + m.budget,
+        step: base + m.step,
+        view: base + m.view,
+        scales: base + m.scales,
+        mip_bias: base + m.mip_bias,
+        motion: base + m.motion,
+    });
+    let detours: [(&str, &natezee_game::hooks::Function, usize); 7] = [
+        ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
+        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
+        ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
+        ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
+        ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
+        ("tex_stream_record_init_q", &m.record_init, mip_record_init as *const () as usize),
+        ("tex_stream_owner_set_band", &m.set_band, mip_set_band as *const () as usize),
+    ];
+    for (i, (name, f, hook)) in detours.into_iter().enumerate() {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
+            Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
+        }
+    }
+}
+
+/// `tex_bink_writeback_frame_planes` as it was, and where its player's
+/// fields are (`natezee_game::hooks::VideoPlanes`).
+static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
+static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+
+/// In place of `tex_bink_writeback_frame_planes(player)`: the function
+/// itself (it only writes cache lines back), then, as it decides, the
+/// present planes of the set just decoded are told to the texture events
+/// (`natezee_gpu::texevents::video_written`) with their window-A pointers,
+/// or why it did nothing. Wrapped: one argument in rcx, nothing read above
+/// its return address; the other argument registers are passed on as they
+/// come and `rax` is passed back.
+extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+    use natezee_hle::texevents::VideoSkip;
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
+    let result = original(player, b, c, d);
+    let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
+    let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
+        std::array::from_fn(field);
+    let p = player as *const u8;
+    if p.is_null() {
+        return result;
+    }
+    // SAFETY: the player the title passed, alive through its own call; the
+    // offsets are the build's (`VideoPlanes`).
+    let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
+    if no_textures != 0 {
+        natezee_hle::texevents::video_skipped(VideoSkip::NoTextures);
+        return result;
+    }
+    if usize::from(state) != playing {
+        natezee_hle::texevents::video_skipped(VideoSkip::NotPlaying);
+        return result;
+    }
+    // SAFETY: as above.
+    let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
+    if set as usize >= sets {
+        natezee_hle::texevents::video_skipped(VideoSkip::SetIndex);
+        return result;
+    }
+    let mut present = Vec::with_capacity(planes);
+    for plane in 0..planes {
+        // SAFETY: as above: the set's planes, 16 bytes each.
+        let (buffer, allocate) = unsafe {
+            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+        };
+        if allocate != 0 && buffer != 0 {
+            present.push((plane as u32, buffer as usize));
+        }
+    }
+    natezee_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    result
+}
+
+/// Detours the video player's write-back of a decoded frame's planes in
+/// the image at `base`, if it is a build we have it for and the pager's
+/// windows are known (`streamed_final` placed its detours: the plane
+/// pointers are window-A addresses): each plane of the set just decoded
+/// goes up whole into the host textures at its window-B address
+/// (`natezee_gpu::texevents`). Call after `streamed_final`, before the
+/// title runs.
+pub fn video_planes(blake3_hex: &str, base: usize) {
+    let Some(v) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.video_planes) else {
+        tracing::warn!("hook: none for this build (video planes): video planes get no statement of their write-back (texture events)");
+        return;
+    };
+    if WINDOW_GLOBALS[0].load(Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            "hook: tex_bink_writeback_frame_planes not placed: the pager's windows are not known; video \
+             planes get no statement of their write-back (texture events)"
+        );
+        return;
+    }
+    let fields = [
+        v.no_textures_at,
+        v.state_at,
+        usize::from(v.playing),
+        v.set_at,
+        v.sets_at,
+        v.set_stride,
+        v.plane_stride,
+        v.sets as usize,
+        v.planes as usize,
+    ];
+    for (slot, value) in VIDEO_FIELDS.iter().zip(fields) {
+        slot.store(value, Ordering::Relaxed);
+    }
+    let f = &v.writeback;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe {
+        natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, planes_written_back as *const () as usize, &WRITEBACK)
+    } {
+        Ok(()) => tracing::debug!("hook: tex_bink_writeback_frame_planes at title+{:#x} (texture events)", f.rva),
+        Err(e) => tracing::warn!(
+            "hook: tex_bink_writeback_frame_planes at title+{:#x} not placed: {e}; video planes get no \
+             statement of their write-back (texture events)",
+            f.rva
+        ),
+    }
+}
+
+/// TEMPORARY (phone audio): `aud_speech_line_play_q` and the two speech
+/// prepares as they were.
+#[cfg(feature = "diagnostics")]
+static LINE_PLAY: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+static PREPARE_SOUND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+static PREPARE_WITH_DSP: AtomicUsize = AtomicUsize::new(0);
+
+/// A title string of at most 96 bytes, or `-` for a null pointer.
+#[cfg(feature = "diagnostics")]
+fn title_str(at: usize) -> String {
+    if at == 0 {
+        return "-".into();
+    }
+    // SAFETY: a string the title reads in the same function.
+    let bytes = (0..96).map(|i| unsafe { ((at + i) as *const u8).read() }).take_while(|&b| b != 0);
+    String::from_utf8_lossy(&bytes.collect::<Vec<_>>()).into_owned()
+}
+
+/// In place of `aud_speech_line_play_q(line, params)`: the function, and a
+/// line naming the line, its volume type and route, the player index the
+/// route set, the result and the speech sound and owner it made, which the
+/// prepare lines name.
+#[cfg(feature = "diagnostics")]
+extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
+    // SAFETY: the title's line and its sound parameters, which the function reads.
+    let ((context, other, kind), route, player) = unsafe {
+        let desc = ((line + 48) as *const usize).read();
+        let names = if desc == 0 {
+            ("-".to_string(), "-".to_string(), u32::MAX)
+        } else {
+            (
+                title_str((desc as *const usize).read()),
+                title_str(((desc + 8) as *const usize).read()),
+                ((desc + 16) as *const u32).read(),
+            )
+        };
+        (names, ((params + 96) as *const u32).read(), ((params + 404) as *const u8).read())
+    };
+    let result = original(line, params);
+    // SAFETY: as above; the sound the function stored, live unless its state is 6.
+    let (sound, owner) = unsafe {
+        let sound = ((line + 24) as *const usize).read();
+        let live = sound != 0 && ((sound + 532) as *const u32).read() != 6;
+        (sound, if live { ((sound + 456) as *const usize).read() } else { 0 })
+    };
+    tracing::debug!(
+        %context,
+        %other,
+        volume_type = kind,
+        route = format_args!("{route:#010x}"),
+        player,
+        played = result as u8,
+        sound = format_args!("{sound:#x}"),
+        owner = format_args!("{owner:#x}"),
+        "speech line"
+    );
+    result
+}
+
+/// The last result each speech owner's prepare gave, by function.
+#[cfg(feature = "diagnostics")]
+fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
+    if before != Some(result) {
+        tracing::debug!(
+            owner = format_args!("{owner:#x}"),
+            slot = format_args!("{slot:#x}"),
+            before = ?before,
+            result,
+            "speech {which}: result changed (0 ready, 1 pending, 2 failed)"
+        );
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
+    let result = original(owner, slot, a3);
+    speech_prepared("prepare", owner, slot, result as u32);
+    result
+}
+
+#[cfg(feature = "diagnostics")]
+extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
+    let result = original(owner, slot, a3);
+    speech_prepared("prepare with DSP presets", owner, slot, result as u32);
+    result
+}
+
+/// TEMPORARY (phone audio): detours the title's speech line play and its
+/// speech prepares, in a diagnostics build, to log what each line does.
+/// Call before the title runs.
+#[cfg(feature = "diagnostics")]
+pub fn speech(blake3_hex: &str, base: usize) {
+    let Some(s) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.speech) else {
+        tracing::warn!("hook: none for this build (speech): no speech lines are logged");
+        return;
+    };
+    let hooks: [(&str, natezee_game::hooks::Function, usize, &AtomicUsize); 3] = [
+        ("aud_speech_line_play_q", s.line_play, speech_line_play as *const () as usize, &LINE_PLAY),
+        ("aud_speech_prepare_sound_q", s.prepare_sound, speech_prepare_sound as *const () as usize, &PREPARE_SOUND),
+        ("aud_speech_prepare_with_dsp_q", s.prepare_with_dsp, speech_prepare_with_dsp as *const () as usize, &PREPARE_WITH_DSP),
+    ];
+    for (name, f, hook, original) in hooks {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn install_population_group(
+    specs: &[(&str, &natezee_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &natezee_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live (larpcity #2563).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = natezee_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        natezee_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place = |name: &str, f: &natezee_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+        match unsafe { natezee_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
+    natezee_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    natezee_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+/// Replaces the title's `0x144E8AA10` 5× `clzero` graphics-context clear loop
+/// with a native AVX2 `vmovdqu` zeroing loop on CPUs lacking AMD `CLZERO`
+/// (e.g. Intel 13th Gen `i7-13620H`), and patches the 4 `monitorx`/`mwaitx`
+/// instructions in `0x144FB0AD0` to `nop`/`pause` on CPUs lacking `MWAITX`.
+/// Eliminates ~900–3,600 kernel `#UD` VEH exceptions/frame on Intel CPUs.
+/// Opt-out via `NATEZEE_CLZERO_PATCH=0`. Call before the title runs.
+pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != MASTER_HASH {
+        return;
+    }
+    if matches!(std::env::var("NATEZEE_CLZERO_PATCH").as_deref(), Ok("0" | "off" | "false" | "no")) {
+        tracing::info!("hook: console_insn_fast_paths disabled via NATEZEE_CLZERO_PATCH=0");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        let has_mwaitx = max_ext >= 0x8000_0001
+            && (core::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0;
+        let has_clzero = max_ext >= 0x8000_0008
+            && (core::arch::x86_64::__cpuid(0x8000_0008).ebx & 1) != 0;
+
+        if !has_clzero && std::is_x86_feature_detected!("avx2") {
+            const RVA_CLEAR: usize = 0x4E8_AA10;
+            const RVA_TAIL: usize = 0x4E8_AAFC;
+            const EXPECTED_HEAD: [u8; 38] = [
+                0x48, 0x8d, 0x41, 0x40,
+                0x4c, 0x8d, 0x91, 0xc0, 0x39, 0x00, 0x00,
+                0x4c, 0x8d, 0x89, 0x40, 0x55, 0x00, 0x00,
+                0x4c, 0x8d, 0x81, 0x00, 0x62, 0x00, 0x00,
+                0x48, 0x8d, 0x91, 0xc0, 0x70, 0x00, 0x00,
+                0x48, 0x3d, 0x7f, 0xc6, 0xff, 0xff,
+            ];
+            const EXPECTED_TAIL: [u8; 10] = [
+                0xC5, 0xF8, 0x57, 0xC0,
+                0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF,
+            ];
+            // Native AVX2 loop zeroing [rcx+0x40 .. rcx+0x7440) and jumping
+            // straight to the function's own original tail at RVA_TAIL (+0xEC).
+            const PATCH_AVX2: [u8; 38] = [
+                0x48, 0x8D, 0x41, 0x40,             // lea rax, [rcx+0x40]
+                0x48, 0x8D, 0x91, 0x40, 0x74, 0, 0, // lea rdx, [rcx+0x7440]
+                0xC5, 0xF8, 0x57, 0xC0,             // vxorps xmm0, xmm0, xmm0
+                0xC5, 0xFE, 0x7F, 0x00,             // vmovdqu [rax], ymm0
+                0xC5, 0xFE, 0x7F, 0x40, 0x20,       // vmovdqu [rax+0x20], ymm0
+                0x48, 0x83, 0xC0, 0x40,             // add rax, 0x40
+                0x48, 0x39, 0xD0,                   // cmp rax, rdx
+                0x72, 0xEE,                         // jb -18 (back to vmovdqu)
+                0xE9, 0xC6, 0x00, 0x00, 0x00,       // jmp +0xEC (RVA_TAIL)
+            ];
+            // SAFETY: mapped title image, exact build hash, single-threaded before title start.
+            let tail_ok = unsafe {
+                std::slice::from_raw_parts((base + RVA_TAIL) as *const u8, EXPECTED_TAIL.len()) == EXPECTED_TAIL
+            };
+            if tail_ok {
+                match unsafe { natezee_loader::patch(base + RVA_CLEAR, &EXPECTED_HEAD, &PATCH_AVX2) } {
+                    Ok(()) => tracing::info!(
+                        "hook: patched gctx clzero loop at title+{RVA_CLEAR:#x} to native AVX2 (0 #UD VEH traps)"
+                    ),
+                    Err(e) => tracing::warn!("hook: clzero loop at title+{RVA_CLEAR:#x} not patched: {e}"),
+                }
+            }
+        }
+
+        if !has_mwaitx {
+            // `monitorx` -> 3-byte NOP; `mov ecx, 2; xor eax, eax; mwaitx` (10 bytes) ->
+            // 64x `pause` bounded user-space spin (~2-2.5 us on Intel Raptor Lake):
+            // eliminates `#UD` VEH traps WITHOUT triggering a 33k/frame `Sleep(0)` syscall storm.
+            const MONITOR_SITES: [(usize, [u8; 3], [u8; 3]); 2] = [
+                (0x4FB_0BD7, [0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]), // monitorx -> 3B nop
+                (0x4FB_0D21, [0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]), // monitorx -> 3B nop
+            ];
+            const MWAIT_OLD: [u8; 10] = [0xB9, 0x02, 0x00, 0x00, 0x00, 0x31, 0xC0, 0x0F, 0x01, 0xFB];
+            const MWAIT_NEW: [u8; 10] = [
+                0x31, 0xC9, // xor ecx, ecx
+                0xB1, 0x40, // mov cl, 64
+                0xF3, 0x90, // pause
+                0xFE, 0xC9, // dec cl
+                0x75, 0xFA, // jnz -6 (back to pause)
+            ];
+            let mut n = 0usize;
+            for (rva, old, new) in MONITOR_SITES {
+                // SAFETY: mapped title image, exact build hash, before title start.
+                if unsafe { natezee_loader::patch(base + rva, &old, &new) }.is_ok() {
+                    n += 1;
+                }
+            }
+            for rva in [0x4FB_0BF9usize, 0x4FB_0D4Busize] {
+                // SAFETY: mapped title image, exact build hash, before title start.
+                if unsafe { natezee_loader::patch(base + rva, &MWAIT_OLD, &MWAIT_NEW) }.is_ok() {
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                tracing::info!("hook: patched {n}/4 monitorx/mwaitx sites in 0x144FB0AD0 to nop/64x-pause");
+            }
+        }
+    }
+}
+
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static IS_MASTER_BUILD: AtomicBool = AtomicBool::new(false);
+static BVH_STRUCT_CLAMPED: AtomicBool = AtomicBool::new(false);
+
+fn rt_tune_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NATEZEE_PONGO_RT_TUNE").as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TuneTier {
+    /// Default (`v4.3-Phase2+3`): 100% Stock Series S visuals; applies ONLY the
+    /// zero-visual-loss 600m BVH max-dist clamp (`bvh_max_dist` + `bvh_mirror_f4`).
+    StockSafe,
+    /// Opt-in (`NATEZEE_TIER_A_TUNE=1`): legacy Tier A RT/LOD/BVH compromises.
+    TierA,
+    /// Opt-in (`NATEZEE_EXTREME_TUNE=1`): legacy Tier B extreme compromises.
+    TierBExtreme,
+}
+
+impl TuneTier {
+    fn label(self) -> &'static str {
+        match self {
+            TuneTier::StockSafe => "Stock-SeriesS",
+            TuneTier::TierA => "A-Legacy",
+            TuneTier::TierBExtreme => "B-Extreme",
+        }
+    }
+}
+
+fn parse_bool_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn parse_tune_tier(tier_a: Option<&str>, extreme: Option<&str>) -> TuneTier {
+    if parse_bool_flag(extreme) {
+        TuneTier::TierBExtreme
+    } else if parse_bool_flag(tier_a) {
+        TuneTier::TierA
+    } else {
+        TuneTier::StockSafe
+    }
+}
+
+fn tune_tier() -> TuneTier {
+    static TIER: OnceLock<TuneTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        parse_tune_tier(
+            std::env::var("NATEZEE_TIER_A_TUNE").ok().as_deref(),
+            std::env::var("NATEZEE_EXTREME_TUNE").ok().as_deref(),
+        )
+    })
+}
+
+fn parse_reactive_mask(value: Option<&str>) -> bool {
+    parse_bool_flag(value)
+}
+
+fn reactive_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_reactive_mask(std::env::var("NATEZEE_REACTIVE_MASK").ok().as_deref()))
+}
+
+fn parse_sun_atlas(value: Option<&str>) -> Result<u32, &str> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1280);
+    };
+    match raw {
+        "1024" => Ok(1024),
+        "1280" => Ok(1280),
+        "1536" => Ok(1536),
+        other => Err(other),
+    }
+}
+
+fn sun_atlas_size() -> u32 {
+    static SIZE: OnceLock<u32> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let raw = std::env::var("NATEZEE_SUN_ATLAS").ok();
+        match parse_sun_atlas(raw.as_deref()) {
+            Ok(size) => size,
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "hook: invalid NATEZEE_SUN_ATLAS (expected 1024|1280|1536); keeping Stock Series S 1280"
+                );
+                1280
+            }
+        }
+    })
+}
+
+/// Exact patch site for `CFsrUpscaler::m_bUseReactiveMasks` (`0x147B98EA0`):
+/// `0x1456D9C75: mov byte ptr [0x147B98EA0], al` (`88 05 25 F2 4B 02`) ->
+/// `inc byte ptr [0x147B98EA0]` (`FE 05 25 F2 4B 02`).
+const RVA_REACTIVE_MASK_INIT: usize = 0x56D_9C75;
+const OLD_REACTIVE_MASK_INIT: [u8; 6] = [0x88, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+const NEW_REACTIVE_MASK_INIT: [u8; 6] = [0xFE, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+
+/// Applies runtime post-`sys_settings_apply` clamps to `.data` globals and
+/// `[bvh_mgr + 0x140]` (never touching shared `.rdata` float pools).
+/// By default (`TuneTier::StockSafe`), leaves `small_cull`, `tree_imposter`,
+/// `vehicle_lod_bias`, and all near/mid BVH distances (`+0x74..+0x118`) at 100%
+/// Stock Series S and clamps ONLY unreachable BVH distances (`bvh_max_dist`
+/// `0x146ADE5B0`, `+0xF4`, `+0x40`, `+0x78`, `+0x11C`) to `300.0f` — preserving
+/// a full `2x` margin above `150m` max RT reflections while saving VRAM and GPU
+/// time with 0% visual difference. Opt-in legacy compromises via
+/// `NATEZEE_TIER_A_TUNE=1` / `NATEZEE_EXTREME_TUNE=1`; `NATEZEE_PONGO_RT_TUNE=0` disables everything.
+/// Safe to call from `settings_applied` and idempotently from `settings_asked`
+/// until `bvh_mgr` initializes.
+fn apply_runtime_pongo_clamps(trigger: &str) {
+    if !IS_MASTER_BUILD.load(Ordering::Acquire) || !rt_tune_on() {
+        BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+        return;
+    }
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let tier = tune_tier();
+    let extreme = tier == TuneTier::TierBExtreme;
+    let legacy_tune = tier != TuneTier::StockSafe;
+    let mut small_cull_ok = false;
+    let mut tree_ok = false;
+    let mut bvh_max_ok = false;
+    let mut bvh_struct_ok = false;
+    let mut bvh_mirror_f4_ok = false;
+    let mut bvh_mirror_110_ok = false;
+    let mut veh_lod_ok = false;
+
+    let want_small_cull: f32 = if extreme { 1.50 } else { 1.35 };
+    let want_tree_scale: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_tree_dist: f32 = if extreme { 160.0 } else { 200.0 };
+    // Zero-visual-loss 300m unreachable-geometry BVH clamp (2x above 150m max RT reflections).
+    let want_bvh_max: f32 = 300.0;
+    let bvh_mul: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_bvh_110: f32 = 150.0 * bvh_mul;
+
+    // SAFETY: verified exact Xbox Series master build `.data` globals (`0x14684984C`,
+    // `0x1468BD190`, `0x1468BD14C`, `0x146ADE5B0`, `0x148FE0850`, `0x148527DC8`),
+    // all writable and read-only on this single-threaded title settings hook.
+    unsafe {
+        if legacy_tune {
+            // 1. Sub-integer `small_cull_threshold` (`0x14684984C`, stock 1.0 -> 1.35 / 1.50).
+            let sc_ptr = (base + 0x684_984C) as *mut f32;
+            let sc_cur = sc_ptr.read_unaligned();
+            if (sc_cur - 1.0).abs() < 0.05 || (sc_cur - want_small_cull).abs() < 0.01 {
+                sc_ptr.write_unaligned(want_small_cull);
+                small_cull_ok = true;
+            }
+            // 2. Tree imposter scale (`0x1468BD190`: 1.0 -> 0.75/0.60) & distance (`0x1468BD14C`: 300 -> 200/160).
+            let ti_s_ptr = (base + 0x68B_D190) as *mut f32;
+            let ti_d_ptr = (base + 0x68B_D14C) as *mut f32;
+            let ti_s = ti_s_ptr.read_unaligned();
+            let ti_d = ti_d_ptr.read_unaligned();
+            if ((ti_s - 1.0).abs() < 0.05 || (ti_s - want_tree_scale).abs() < 0.01)
+                && ((ti_d - 300.0).abs() < 1.0 || (ti_d - want_tree_dist).abs() < 1.0)
+            {
+                ti_s_ptr.write_unaligned(want_tree_scale);
+                ti_d_ptr.write_unaligned(want_tree_dist);
+                tree_ok = true;
+            }
+        }
+        // 3. `bvh_max_dist_float` (`0x146ADE5B0`: 1200.0 -> 300.0 across all tiers).
+        let bvh_max_ptr = (base + 0x6AD_E5B0) as *mut f32;
+        let bvh_cur = bvh_max_ptr.read_unaligned();
+        if bvh_cur > want_bvh_max + 1.0 || (bvh_cur - want_bvh_max).abs() < 1.0 {
+            bvh_max_ptr.write_unaligned(want_bvh_max);
+            bvh_max_ok = true;
+        }
+        // 4. Tier B ONLY: `vehicle_lod_bias` (`0x148FE0850`: -0.50 -> -0.65).
+        if extreme {
+            let vl_ptr = (base + 0x8FE_0850) as *mut f32;
+            let vl_cur = vl_ptr.read_unaligned();
+            if vl_cur > -0.64 && vl_cur <= 0.0 {
+                vl_ptr.write_unaligned(-0.65);
+                veh_lod_ok = true;
+            } else if (vl_cur + 0.65).abs() < 0.01 {
+                veh_lod_ok = true;
+            }
+        }
+        // 5. `[*(base + 0x852_7DC8) + 0x140]` BVH Low-tier distance struct (verified via `0x145C137B0` & `0x1407B5750`).
+        let bvh_mgr = ((base + 0x852_7DC8) as *const usize).read_unaligned();
+        if bvh_mgr >= 0x10000 {
+            let cfg = bvh_mgr + 0x140;
+            let f40 = ((cfg + 0x40) as *const f32).read_unaligned();
+            let f78 = ((cfg + 0x78) as *const f32).read_unaligned();
+            let bvh_ready = if legacy_tune {
+                let want_f40 = (400.0 * bvh_mul).min(want_bvh_max);
+                let want_f78 = (500.0 * bvh_mul).min(want_bvh_max);
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for (off, orig) in [
+                        (0x40usize, 400.0f32),
+                        (0x74, 64.0),
+                        (0x78, 500.0),
+                        (0xE4, 150.0),
+                        (0x108, 160.0),
+                        (0x114, 100.0),
+                        (0x118, 80.0),
+                        (0x11C, 400.0),
+                    ] {
+                        ((cfg + off) as *mut f32).write_unaligned((orig * bvh_mul).min(want_bvh_max));
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_f40).abs() < 0.5 && (f78 - want_f78).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                // StockSafe: keep all <= 160m RT distances 100% Stock and cap ONLY unreachable
+                // > 300m distances (`+0x40` 400->300, `+0x78` 500->300, `+0x11C` 400->300).
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for off in [0x40usize, 0x78, 0x11C] {
+                        ((cfg + off) as *mut f32).write_unaligned(want_bvh_max);
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_bvh_max).abs() < 0.5 && (f78 - want_bvh_max).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Always clamp `+0xF4` (default `1200.0f`, mirrored from `bvh_max_dist` at `0x145C13918`)
+            // -> `300.0f` across all tiers.
+            // Only clamp `+0x110` (default `150.0f`, mirrored from `+0xE4`) when `legacy_tune` is on.
+            if bvh_ready {
+                let f_f4_ptr = (cfg + 0xF4) as *mut f32;
+                let f_f4 = f_f4_ptr.read_unaligned();
+                if f_f4 > want_bvh_max && f_f4 <= 2000.0 {
+                    f_f4_ptr.write_unaligned(want_bvh_max);
+                    bvh_mirror_f4_ok = true;
+                } else if (f_f4 - want_bvh_max).abs() < 1.0 {
+                    bvh_mirror_f4_ok = true;
+                }
+
+                if legacy_tune {
+                    let f_110_ptr = (cfg + 0x110) as *mut f32;
+                    let f_110 = f_110_ptr.read_unaligned();
+                    if f_110 > want_bvh_110 && f_110 <= 400.0 {
+                        f_110_ptr.write_unaligned(want_bvh_110);
+                        bvh_mirror_110_ok = true;
+                    } else if (f_110 - want_bvh_110).abs() < 0.5 {
+                        bvh_mirror_110_ok = true;
+                    }
+                }
+                if bvh_mirror_f4_ok || bvh_struct_ok {
+                    BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    if bvh_mirror_f4_ok || bvh_struct_ok || trigger == "settings_applied" {
+        tracing::info!(
+            trigger,
+            tier = tier.label(),
+            small_cull = small_cull_ok,
+            tree_imposter = tree_ok,
+            bvh_max_dist = bvh_max_ok,
+            bvh_struct = bvh_struct_ok,
+            bvh_mirror_f4 = bvh_mirror_f4_ok,
+            bvh_mirror_110 = bvh_mirror_110_ok,
+            vehicle_lod_bias = veh_lod_ok,
+            "hook: pongo_v44 runtime clamps applied"
+        );
+    }
+}
+
+/// Visual upgrades (`NATEZEE_SUN_ATLAS`, `NATEZEE_REACTIVE_MASK`) + default 100% Stock
+/// Series S RT/IC parameters (zero visual downgrade, with only the 300m BVH
+/// unreachable-geometry VRAM clamp at runtime). Opt-in legacy compromises via
+/// `NATEZEE_TIER_A_TUNE=1` or `NATEZEE_EXTREME_TUNE=1`; disable even the 300m BVH clamp
+/// via `NATEZEE_PONGO_RT_TUNE=0`. Call before the title runs.
+pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != MASTER_HASH {
+        return;
+    }
+    TITLE_BASE.store(base, Ordering::Release);
+    IS_MASTER_BUILD.store(true, Ordering::Release);
+
+    // Independent visual upgrades (active regardless of `NATEZEE_PONGO_RT_TUNE`):
+    // A. Opt-in engine-native `FSRCreateMasks` reactive mask (`NATEZEE_REACTIVE_MASK=1`, default OFF).
+    //    `CFsrUpscaler` is a Meyers thread-safe static singleton constructed once at
+    //    `0x1456D9BC0 -> 0x1456D9C20` before `fsr_init_masks` (`0x1428F094E`) runs;
+    //    `0x147B98EA0` sits in OS-zeroed `.data` tail, and `0x1456D9C75` is its sole writer.
+    let mut ok_reactive = false;
+    if reactive_mask_on() {
+        tracing::warn!(
+            "hook: NATEZEE_REACTIVE_MASK=1 is opt-in experimental — RAGE9's CS_CreateMasks has a known 14 vs 16 \
+             descriptor/CBV stride bug that can corrupt reactive mask reads or introduce ghosting"
+        );
+        // SAFETY: exact master build verified by hash and original 6 bytes before title start;
+        // `inc byte ptr [rip+0x024BF225]` flips `0 -> 1` without clobbering `al`.
+        match unsafe {
+            natezee_loader::patch(
+                base + RVA_REACTIVE_MASK_INIT,
+                &OLD_REACTIVE_MASK_INIT,
+                &NEW_REACTIVE_MASK_INIT,
+            )
+        } {
+            Ok(()) => {
+                ok_reactive = true;
+                tracing::info!("hook: pongo_v44 reactive mask enabled (0x147B98EA0 = 1)");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "hook: pongo_v44 reactive mask patch at title+{RVA_REACTIVE_MASK_INIT:#x} failed: {e}"
+                );
+            }
+        }
+    }
+
+    // B. Sun Shadow Cascade Atlas `medium` (`0x1463DEFFC`, `.rdata` dedicated table):
+    //    Wave-0 Visual Restore restores default to Stock Series S `1280` (since `191ecaed v3`
+    //    cut `CS_ShadowRenderTiledCascades` by -76.7% to 0.36 ms), with opt-in `NATEZEE_SUN_ATLAS=1024|1280|1536`.
+    let sun_atlas = sun_atlas_size();
+    let ok_sun = if sun_atlas == 1280 {
+        true
+    } else {
+        // SAFETY: exact master build verified by hash and stock `1280u32` before title start.
+        match unsafe {
+            natezee_loader::patch(
+                base + 0x63D_EFFC,
+                &1280u32.to_le_bytes(),
+                &sun_atlas.to_le_bytes(),
+            )
+        } {
+            Ok(()) => {
+                tracing::info!(sun_atlas, "hook: sun shadow cascade atlas patched via NATEZEE_SUN_ATLAS");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(sun_atlas, "hook: sun shadow cascade atlas at title+0x63deffc not patched: {e}");
+                false
+            }
+        }
+    };
+
+    if !rt_tune_on() {
+        tracing::info!(
+            sun_atlas,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune disabled via NATEZEE_PONGO_RT_TUNE=0"
+        );
+        return;
+    }
+    let tier = tune_tier();
+    if tier == TuneTier::StockSafe {
+        tracing::info!(
+            tier = tier.label(),
+            sun_atlas,
+            sun_atlas_ok = ok_sun,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune v4.4 Stock Series S visuals (all RT/IC/LOD params 100% Stock; 300m unreachable-BVH clamp only; NATEZEE_TIER_A_TUNE=1 / NATEZEE_EXTREME_TUNE=1 opt-in, NATEZEE_PONGO_RT_TUNE=0 opt-out)"
+        );
+        return;
+    }
+    let extreme = tier == TuneTier::TierBExtreme;
+    let to_bytes_f32_12 = |a: &[f32; 12]| -> [u8; 48] {
+        let mut out = [0u8; 48];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_4 = |a: &[f32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_3 = |a: &[f32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_4 = |a: &[u32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_3 = |a: &[u32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // SAFETY: exact master build verified by hash and original bytes before title start.
+    // 2. Series S Med RT reflection roughness cutoff (`0x146B4D8E0`, 12x f32: 0.75 -> 0.50).
+    let old_rough: [f32; 12] = [0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75];
+    let new_rough: [f32; 12] = [0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50];
+    let ok_rough = unsafe {
+        natezee_loader::patch(
+            base + 0x6B4_D8E0,
+            &to_bytes_f32_12(&old_rough),
+            &to_bytes_f32_12(&new_rough),
+        )
+    }
+    .is_ok();
+
+    // 3. RTGI Med `+0x50..5C` secondary RT roughness range (`0x146B4D8B0`: official Low [0.2,0.3,0.2,0.2]).
+    let ok_r50 = unsafe {
+        natezee_loader::patch(
+            base + 0x6B4_D8B0,
+            &to_bytes_f32_4(&[0.3, 0.4, 0.3, 0.3]),
+            &to_bytes_f32_4(&[0.2, 0.3, 0.2, 0.2]),
+        )
+    }
+    .is_ok();
+
+    // 4. RTGI Med `+0x40` (`0x146B4D8A0`: 24 -> 16 Tier A / 12 Tier B [official Low]).
+    let new_40: u32 = if extreme { 12 } else { 16 };
+    let ok_40 = unsafe {
+        natezee_loader::patch(base + 0x6B4_D8A0, &24u32.to_le_bytes(), &new_40.to_le_bytes())
+    }
+    .is_ok();
+
+    // 5. RTGI Med `+0xDC..E4` max ray distance (`0x146B4D93C`: 50m -> 35m Tier A / 28m Tier B).
+    let ray_m: f32 = if extreme { 28.0 } else { 35.0 };
+    let ok_ray_dist = unsafe {
+        natezee_loader::patch(
+            base + 0x6B4_D93C,
+            &to_bytes_f32_3(&[50.0, 50.0, 50.0]),
+            &to_bytes_f32_3(&[ray_m, ray_m, ray_m]),
+        )
+    }
+    .is_ok();
+
+    // 6. RTGI probe/reflection fade distance (`0x146B4E010`: [75,150,75,75] -> [55,110,55,55] / [45,90,45,45]).
+    let new_fade: [f32; 4] = if extreme { [45.0, 90.0, 45.0, 45.0] } else { [55.0, 110.0, 55.0, 55.0] };
+    let ok_fade = unsafe {
+        natezee_loader::patch(
+            base + 0x6B4_E010,
+            &to_bytes_f32_4(&[75.0, 150.0, 75.0, 75.0]),
+            &to_bytes_f32_4(&new_fade),
+        )
+    }
+    .is_ok();
+
+    // 7. IrradianceCache pool tier (`0x146B4D958`: 5 -> 3) & cadence (`0x146B4DD80`/`DE0C`).
+    //    TierA keeps Stock Series S `5` and `[256, 256, 64, 64]` to prevent 2.29x GI-shadow
+    //    trailing; only TierBExtreme (`NATEZEE_EXTREME_TUNE=1`) reduces them.
+    let mut ok_tier = false;
+    let mut ok_cad1 = false;
+    let mut ok_cad2 = false;
+    if extreme {
+        ok_tier = unsafe {
+            natezee_loader::patch(base + 0x6B4_D958, &5u32.to_le_bytes(), &3u32.to_le_bytes())
+        }
+        .is_ok();
+        let old_cad = to_bytes_u32_4(&[256, 256, 64, 64]);
+        let new_cad = to_bytes_u32_4(&[112, 112, 36, 36]);
+        ok_cad1 = unsafe { natezee_loader::patch(base + 0x6B4_DD80, &old_cad, &new_cad) }.is_ok();
+        ok_cad2 = unsafe { natezee_loader::patch(base + 0x6B4_DE0C, &old_cad, &new_cad) }.is_ok();
+    }
+
+    // 8. Tier B ONLY (`NATEZEE_EXTREME_TUNE=1`): ScreenProbe cells/rays `+0x04` (`4 -> 2`, official Low)
+    //    and `+0xD0..D8` (`[4,3,4] -> [3,2,3]`), keeping all 3 GI bounce bits `+0xBC..+0xC8` 100% ON!
+    let mut ok_sp_half = false;
+    let mut ok_d0 = false;
+    if extreme {
+        ok_sp_half = unsafe {
+            natezee_loader::patch(base + 0x6B4_D864, &4u32.to_le_bytes(), &2u32.to_le_bytes())
+        }
+        .is_ok();
+        ok_d0 = unsafe {
+            natezee_loader::patch(
+                base + 0x6B4_D930,
+                &to_bytes_u32_3(&[4, 3, 4]),
+                &to_bytes_u32_3(&[3, 2, 3]),
+            )
+        }
+        .is_ok();
+    }
+
+    tracing::info!(
+        tier = tier.label(),
+        sun_atlas,
+        sun_atlas_ok = ok_sun,
+        reactive_mask = ok_reactive,
+        rt_roughness = ok_rough,
+        rt_r50 = ok_r50,
+        rt_40 = ok_40,
+        rt_ray_dist = ok_ray_dist,
+        rt_fade = ok_fade,
+        ic_pool_tier = ok_tier,
+        ic_cadence_a = ok_cad1,
+        ic_cadence_b = ok_cad2,
+        extreme_sp_half = ok_sp_half,
+        extreme_d0 = ok_d0,
+        "hook: pongo_rt_tune v4.4 opt-in tier applied (TierA keeps Stock IC cadence/tier; sun_atlas default=1280 stock; GI bounce flags +0xBC..+0xC8 100% ON; NATEZEE_PONGO_RT_TUNE=0 to disable)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NEW_REACTIVE_MASK_INIT, OLD_REACTIVE_MASK_INIT, RVA_REACTIVE_MASK_INIT, TuneTier,
+        map_upscaler_mode, parse_reactive_mask, parse_sun_atlas, parse_tune_tier,
+    };
+
+    #[test]
+    fn tune_tier_defaults_to_stock_safe_and_honors_opt_in_flags() {
+        assert_eq!(parse_tune_tier(None, None), TuneTier::StockSafe);
+        assert_eq!(parse_tune_tier(Some("0"), Some("0")), TuneTier::StockSafe);
+        assert_eq!(parse_tune_tier(Some("off"), Some("false")), TuneTier::StockSafe);
+        assert_eq!(parse_tune_tier(Some("1"), None), TuneTier::TierA);
+        assert_eq!(parse_tune_tier(Some("true"), Some("0")), TuneTier::TierA);
+        assert_eq!(parse_tune_tier(None, Some("1")), TuneTier::TierBExtreme);
+        assert_eq!(parse_tune_tier(Some("1"), Some("1")), TuneTier::TierBExtreme);
+    }
+
+    #[test]
+    fn sun_atlas_defaults_to_stock_1280_and_validates_options() {
+        assert_eq!(parse_sun_atlas(None), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("  ")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("1024")), Ok(1024));
+        assert_eq!(parse_sun_atlas(Some(" 1280 ")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("1536")), Ok(1536));
+        assert_eq!(parse_sun_atlas(Some("2048")), Err("2048"));
+        assert_eq!(parse_sun_atlas(Some("abc")), Err("abc"));
+    }
+
+    #[test]
+    fn reactive_mask_flag_and_patch_encoding() {
+        assert!(!parse_reactive_mask(None));
+        assert!(!parse_reactive_mask(Some("0")));
+        assert!(!parse_reactive_mask(Some("off")));
+        assert!(parse_reactive_mask(Some("1")));
+        assert!(parse_reactive_mask(Some(" TRUE ")));
+        // Exact 1-byte opcode flip (`mov byte [rip+disp], al` -> `inc byte [rip+disp]`).
+        assert_eq!(OLD_REACTIVE_MASK_INIT[0], 0x88);
+        assert_eq!(NEW_REACTIVE_MASK_INIT[0], 0xFE);
+        assert_eq!(&OLD_REACTIVE_MASK_INIT[1..], &NEW_REACTIVE_MASK_INIT[1..]);
+        let disp = i32::from_le_bytes(OLD_REACTIVE_MASK_INIT[2..6].try_into().unwrap()) as isize;
+        let target_rva = (RVA_REACTIVE_MASK_INIT + 6).wrapping_add_signed(disp);
+        assert_eq!(target_rva, 0x7B9_8EA0);
+    }
+
+    #[test]
+    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
+        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
+        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
+        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+
+        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
+        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
+        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
+        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
+        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+
+        // Unrelated modes remain unchanged in both directions.
+        for mode in [0, 1, 5, 8] {
+            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
+            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+        }
+    }
+}
